@@ -1,0 +1,31 @@
+[package]
+name = "antdock"
+version = "0.1.0"
+edition = "2024"
+description = "Linux desktop tool: macOS-style dock + launcher + window switcher"
+publish = false
+
+[dependencies]
+# advanced：右键菜单要遍历控件树查图标的位置（iced::advanced::widget::operate）
+iced = { version = "0.14", features = ["image", "svg", "advanced"] }
+iced_exwlshell = "0.21.4"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+zbus = { version = "6.2", default-features = false, features = ["tokio", "proxy", "service", "default-rt", "tracing"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+futures-util = "0.3"
+libc = "0.2"
+freedesktop-icons = "0.2"
+serde_json = "1"
+toml = { version = "1", default-features = false, features = ["std", "serde", "parse"] }
+futures-timer = "0.3"
+tracing-subscriber = "0.3"
+
+[profile.dev]
+# GUI 冷启动体验优先，开发期保持快速增量编译
+opt-level = 1
+
+[profile.release]
+# 同 dev：冷启动体验优先（iced 全量优化的编译要十几分钟，收益只在跑分）
+opt-level = 1

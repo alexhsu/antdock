@@ -1,0 +1,14 @@
+/target
+Cargo.lock.bak
+*.swp
+
+# 本机/会话产物
+.zcode/
+antdock.log
+
+# 备份文件
+*.bak
+*.bak-*
+
+# 设计稿不入库（本地保留）
+design/

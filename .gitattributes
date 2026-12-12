@@ -1,0 +1,14 @@
+# 文本文件统一 LF（代码要在 Linux 上跑，CRLF 会让 shell 脚本失效）
+* text=auto
+*.sh text eol=lf
+*.rs text eol=lf
+*.py text eol=lf
+*.toml text eol=lf
+*.md text eol=lf
+*.svg text eol=lf
+
+# 设计源文件按二进制处理
+*.png binary
+*.jpg binary
+*.figcraft binary
+*.vectorcraft binary
