@@ -93,7 +93,7 @@ pub fn spawn() -> Receiver<(String, Ev)> {
                 .build()
                 .expect("tokio runtime");
             if let Err(e) = rt.block_on(run_portal(tx)) {
-                eprintln!("shortcut: {e}");
+                tracing::error!("shortcut: {e}");
             }
         })
         .expect("启动快捷键线程失败");
@@ -140,7 +140,7 @@ async fn run_portal(tx: Sender<(String, Ev)>) -> Result<(), Box<dyn std::error::
             v.downcast_ref::<ObjectPath<'_>>().ok().map(|p| p.to_string())
         })
         .ok_or("CreateSession 无 session_handle")?;
-    println!("shortcut: session {session}");
+    tracing::info!("shortcut: session {session}");
 
     // BindShortcuts
     let mut bind_opts: HashMap<&str, Value<'_>> = HashMap::new();
@@ -199,7 +199,7 @@ async fn run_portal(tx: Sender<(String, Ev)>) -> Result<(), Box<dyn std::error::
     if args.response_code != 0 {
         return Err(format!("BindShortcuts 被拒绝（code={}）", args.response_code).into());
     }
-    println!("shortcut: 绑定成功（{}）", bound.join("、"));
+    tracing::info!("shortcut: 绑定成功（{}）", bound.join("、"));
 
     // 循环监听 Activated / Deactivated（两条信号流交错收；两条流的消息类型不同，
     // 各自拆出要用的字段再合流）
@@ -221,7 +221,7 @@ async fn run_portal(tx: Sender<(String, Ev)>) -> Result<(), Box<dyn std::error::
         if handle != session {
             continue;
         }
-        println!("shortcut: {ev:?} id={id}");
+        tracing::info!("shortcut: {ev:?} id={id}");
         tx.send((id, ev)).ok();
     }
 }

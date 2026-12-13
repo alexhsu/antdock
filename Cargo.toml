@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 # advanced：右键菜单要遍历控件树查图标的位置（iced::advanced::widget::operate）
-iced = { version = "0.14", features = ["image", "svg", "advanced"] }
+iced = { version = "0.14", features = ["image", "svg", "advanced", "canvas"] }
 iced_exwlshell = "0.21.4"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client"] }
@@ -20,7 +20,14 @@ freedesktop-icons = "0.2"
 serde_json = "1"
 toml = { version = "1", default-features = false, features = ["std", "serde", "parse"] }
 futures-timer = "0.3"
-tracing-subscriber = "0.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# 汉字 → 拼音（启动器的拼音搜索）。纯查表、无外部依赖；plain：不带声调的读音 + 首字母
+pinyin = { version = "0.10", default-features = false, features = ["plain"] }
+# Lua 插件的虚拟机。lua55：和系统自带的 lua、Hyprland 内嵌的解释器同一个大版本，插件
+# 作者可以用 `lua` 命令行直接试代码；vendored：Lua 的源码随本程序一起编译，不依赖系统里
+# 装没装 Lua（也不要 dynamic library 版本对不对）
+mlua = { version = "0.12.3", features = ["lua55", "vendored"] }
 
 [profile.dev]
 # GUI 冷启动体验优先，开发期保持快速增量编译

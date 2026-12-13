@@ -70,7 +70,7 @@ pub fn spawn(js: &str, kind: &str) {
         .name("kwin-script".into())
         .spawn(move || {
             if let Err(e) = run(&js, &kind) {
-                eprintln!("kwin-script: 执行 {kind} 脚本失败：{e}");
+                tracing::error!("kwin-script: 执行 {kind} 脚本失败：{e}");
             }
         })
         .expect("启动 kwin-script 线程失败");

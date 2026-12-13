@@ -58,7 +58,7 @@ struct KwinBridge {
 #[zbus::interface(name = "org.antdock.kwin")]
 impl KwinBridge {
     fn snapshot(&self, payload: String) {
-        eprintln!("kwin-bridge: 收到快照 {} 字节", payload.len());
+        tracing::trace!("kwin-bridge: 收到快照 {} 字节", payload.len());
         if let Ok(mut slot) = self.latest.lock() {
             *slot = Some(payload);
         }
@@ -77,7 +77,7 @@ pub fn spawn() -> (Receiver<Vec<WinEntry>>, Sender<Cmd>) {
                 .build()
                 .expect("tokio runtime");
             if let Err(e) = rt.block_on(run_kde(tx, cmd_rx)) {
-                eprintln!("kwin-backend: {e}");
+                tracing::error!("kwin-backend: {e}");
             }
         })
         .expect("启动 KWin 后端线程失败");
@@ -95,7 +95,7 @@ async fn run_kde(tx: Sender<Vec<WinEntry>>, cmd_rx: Receiver<Cmd>) -> Result<(),
     let bridge = KwinBridge { latest: latest.clone() };
     conn.object_server().at(PATH, bridge).await?;
     conn.request_name(SERVICE).await?;
-    println!("kwin-backend: Snapshot 服务就绪");
+    tracing::info!("kwin-backend: Snapshot 服务就绪");
 
     let scripting = ScriptingProxy::new(&conn).await?;
 
@@ -108,26 +108,26 @@ async fn run_kde(tx: Sender<Vec<WinEntry>>, cmd_rx: Receiver<Cmd>) -> Result<(),
         // UI 命令（激活）：生成针对性激活脚本
         while let Ok(cmd) = cmd_rx.try_recv() {
             if let Cmd::Activate(slot) = cmd {
-                eprintln!("kwin-backend: [激活] 收到命令 slot={slot}");
+                tracing::info!("kwin-backend: [激活] 收到命令 slot={slot}");
                 let Some(uuid) = slots.iter().find(|(_, s)| **s == slot).map(|(uuid, _)| uuid.clone())
                 else {
-                    eprintln!("kwin-backend: [激活] 槽位 {slot} 无 uuid");
+                    tracing::warn!("kwin-backend: [激活] 槽位 {slot} 无 uuid");
                     continue;
                 };
-                eprintln!("kwin-backend: [激活] uuid={uuid}，执行激活脚本");
+                tracing::info!("kwin-backend: [激活] uuid={uuid}，执行激活脚本");
                 kwinscript::spawn(&kwinscript::activate_script(&uuid), "activate");
             }
         }
 
         // 快照：加载 → 启动（脚本 callDBus 推送）→ 卸载
-        eprintln!("kwin-backend: 循环一轮");
+        tracing::trace!("kwin-backend: 循环一轮");
         let id = match scripting
             .load_script(snapshot_path.to_str().unwrap_or(""), PLUGIN_SNAPSHOT)
             .await
         {
             Ok(v) => v,
             Err(e) => {
-                eprintln!("kwin-backend: loadScript 失败 {e}；1s 后重试");
+                tracing::warn!("kwin-backend: loadScript 失败 {e}；1s 后重试");
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 continue;
             }
@@ -139,7 +139,7 @@ async fn run_kde(tx: Sender<Vec<WinEntry>>, cmd_rx: Receiver<Cmd>) -> Result<(),
 
         // 解析推送的快照
         let json = latest.lock().ok().and_then(|mut g| g.take()).unwrap_or_default();
-        eprintln!("kwin-backend: 本轮 json {} 字节", json.len());
+        tracing::trace!("kwin-backend: 本轮 json {} 字节", json.len());
         if !json.is_empty() && json != last_json {
             last_json = json.clone();
             match serde_json::from_str::<serde_json::Value>(&json) {
@@ -174,10 +174,10 @@ async fn run_kde(tx: Sender<Vec<WinEntry>>, cmd_rx: Receiver<Cmd>) -> Result<(),
                             });
                         }
                     }
-                    eprintln!("kwin-backend: 解析出 {} 窗口，已推送", wins.len());
+                    tracing::trace!("kwin-backend: 解析出 {} 窗口，已推送", wins.len());
                     let _ = tx.send(wins);
                 }
-                Err(e) => eprintln!("kwin-backend: JSON 解析失败 {e}"),
+                Err(e) => tracing::warn!("kwin-backend: JSON 解析失败 {e}"),
             }
         }
 

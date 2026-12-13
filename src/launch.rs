@@ -68,9 +68,9 @@ pub fn spawn(app_id: &str, exec: &str) -> io::Result<Child> {
     });
     let outcome = rx.recv_timeout(START_TIMEOUT + Duration::from_secs(1));
     match outcome {
-        Ok(Ok(name)) => eprintln!("launch: {app_id} 在 {name} 里运行"),
-        Ok(Err(e)) => eprintln!("launch: {app_id} 没能放进自己的 scope，留在当前单元里：{e}"),
-        Err(_) => eprintln!("launch: {app_id} 没能放进自己的 scope，留在当前单元里：等 systemd 超时"),
+        Ok(Ok(name)) => tracing::info!("launch: {app_id} 在 {name} 里运行"),
+        Ok(Err(e)) => tracing::warn!("launch: {app_id} 没能放进自己的 scope，留在当前单元里：{e}"),
+        Err(_) => tracing::warn!("launch: {app_id} 没能放进自己的 scope，留在当前单元里：等 systemd 超时"),
     }
     Ok(child)
 }

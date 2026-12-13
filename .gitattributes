@@ -12,3 +12,4 @@
 *.jpg binary
 *.figcraft binary
 *.vectorcraft binary
+*.lua text eol=lf

@@ -397,7 +397,7 @@ impl Switcher {
                 if !alt_tab {
                     tasks.push(iced::widget::operation::focus(INPUT_ID.clone()));
                 }
-                eprintln!("switcher: [+{}ms] 呼出（常驻）", self.born.elapsed().as_millis());
+                tracing::info!("switcher: [+{}ms] 呼出（常驻）", self.born.elapsed().as_millis());
                 // 呼出之后面板得真的到了屏幕上才算数：稍后核对一次，没到就重建表面
                 tasks.push(place_later(self.epoch, false));
                 Task::batch(tasks)
@@ -476,11 +476,11 @@ impl Switcher {
                 // 常驻模式没有 WindowClosed 可等：键盘一让出就交给 actseq（它内部
                 // 有自己的时序处理）；激活行不行看合成器——不行的话再改路径
                 if let Some(win) = self.pending_activate.take() {
-                    eprintln!("switcher: 提交（常驻），交给 actseq 激活 {}", win.title);
+                    tracing::info!("switcher: 提交（常驻），交给 actseq 激活 {}", win.title);
                     if let Err(e) =
                         std::process::Command::new(sibling("actseq")).arg(&win.app_id).arg(&win.title).spawn()
                     {
-                        eprintln!("switcher: 启动 actseq 失败：{e}");
+                        tracing::error!("switcher: 启动 actseq 失败：{e}");
                     }
                 }
                 // 收起之后面板得真的离开了屏幕才算数：稍后核对一次，还在就重建表面
@@ -656,7 +656,7 @@ impl Switcher {
                 if self.hidden || self.surface.is_none() {
                     let list = self.filtered();
                     let start = alt_tab_start(&list, self.active_key.as_deref());
-                    eprintln!("switcher: Alt+Tab 呼出，指向第 {start} 条");
+                    tracing::info!("switcher: Alt+Tab 呼出，指向第 {start} 条");
                     return self.open(start, true);
                 }
                 let n = self.filtered().len();
@@ -684,23 +684,23 @@ impl Switcher {
                     match self.backend {
                         Backend::Hyprland => {
                             if self.alt_tab_open {
-                                eprintln!(
+                                tracing::info!(
                                     "[+{}ms] switcher: Alt 松开（switcher-commit），提交第 {} 条",
                                     self.born.elapsed().as_millis(),
                                     self.selected
                                 );
                                 return self.commit_now();
                             }
-                            eprintln!("switcher: Alt 松开（非 Alt+Tab 会话），忽略");
+                            tracing::debug!("switcher: Alt 松开（非 Alt+Tab 会话），忽略");
                         }
                         Backend::Kde => {
                             if self.kb_alive {
-                                eprintln!(
+                                tracing::debug!(
                                     "[+{}ms] switcher: Tab 松开（键盘活着，等 KeyReleased）",
                                     self.born.elapsed().as_millis()
                                 );
                             } else {
-                                eprintln!(
+                                tracing::debug!(
                                     "[+{}ms] switcher: Tab 松开且键盘无事件（抓取失败？），排队兜底提交",
                                     self.born.elapsed().as_millis()
                                 );
@@ -716,10 +716,10 @@ impl Switcher {
                     if self.mods_alt {
                         // 计时器等着裁决的期间，ALT 状态证实了（事件迟到但到了）：
                         // 不是快速点按，作废，继续等 Alt 松开
-                        eprintln!("switcher: 计时器到点时 Alt 已证实按着，作废自动提交");
+                        tracing::debug!("switcher: 计时器到点时 Alt 已证实按着，作废自动提交");
                         return Task::none();
                     }
-                    eprintln!("switcher: 快速点按（Alt 未按住），自动提交第 {} 条", self.selected);
+                    tracing::info!("switcher: 快速点按（Alt 未按住），自动提交第 {} 条", self.selected);
                     return self.commit_now();
                 }
             }
@@ -737,7 +737,7 @@ impl Switcher {
                     tasks.push(iced::widget::operation::focus(INPUT_ID.clone()));
                     // 裁决计时器只是 KDE 的事：那里 Alt 的状态只有面板的键盘看得见
                     if self.alt_tab_open && !self.mods_alt && matches!(self.backend, Backend::Kde) {
-                        eprintln!("switcher: 表面就绪，Alt 状态未证实，排队裁决计时器");
+                        tracing::debug!("switcher: 表面就绪，Alt 状态未证实，排队裁决计时器");
                         tasks.push(self.arm_commit());
                     }
                 }
@@ -762,12 +762,12 @@ impl Switcher {
                 let mut tasks = Vec::new();
                 self.retired = self.surface.take();
                 if self.hidden {
-                    eprintln!("switcher: [+{at}ms] 收起后面板还在屏幕上，按收起位重建表面");
+                    tracing::warn!("switcher: [+{at}ms] 收起后面板还在屏幕上，按收起位重建表面");
                     if let Some((anchor, margin)) = config::panel_hidden_anchor_margin(&self.cfg) {
                         tasks.push(self.rebuild_parked(anchor, margin));
                     }
                 } else {
-                    eprintln!("switcher: [+{at}ms] 呼出后面板还不在屏幕上，重建表面");
+                    tracing::warn!("switcher: [+{at}ms] 呼出后面板还不在屏幕上，重建表面");
                     tasks.push(self.show_new_surface(self.selected, self.alt_tab_open));
                 }
                 return Task::batch(tasks);
@@ -776,7 +776,7 @@ impl Switcher {
                 if self.surface == Some(id) {
                     self.surface = None;
                     self.hidden = true;
-                    eprintln!("switcher: 面板已隐藏");
+                    tracing::info!("switcher: 面板已隐藏");
                     // 非常驻路径：表面没了，合成器肯切焦点了，这时才能交给 actseq 激活
                     if let Some(win) = self.pending_activate.take() {
                         if let Err(e) = std::process::Command::new(sibling("actseq"))
@@ -784,7 +784,7 @@ impl Switcher {
                             .arg(&win.title)
                             .spawn()
                         {
-                            eprintln!("switcher: 启动 actseq 失败：{e}");
+                            tracing::error!("switcher: 启动 actseq 失败：{e}");
                         }
                     }
                 }
@@ -850,7 +850,7 @@ impl Switcher {
                 // 会话里松开 Super（Meta）不许把面板收掉（2026-12-11 用户纠正）
                 if let iced::keyboard::Key::Named(iced::keyboard::key::Named::Alt) = key {
                     if self.alt_tab_open {
-                        eprintln!(
+                        tracing::info!(
                             "[+{}ms] switcher: Alt 松开，提交第 {} 条",
                             self.born.elapsed().as_millis(),
                             self.selected
@@ -858,7 +858,7 @@ impl Switcher {
                         self.mods_alt = false;
                         return self.commit_now();
                     }
-                    eprintln!("switcher: Alt 松开（非 Alt+Tab 会话，忽略）");
+                    tracing::debug!("switcher: Alt 松开（非 Alt+Tab 会话，忽略）");
                 }
             }
             Message::ModsChanged(mods) => {
@@ -1001,7 +1001,8 @@ impl Switcher {
 fn main() -> Result<(), iced_exwlshell::Error> {
     // 先装信号处理：装上之前来的信号会按默认行为杀掉进程（SIGWINCH 类默认忽略的除外）
     let toggle = Arc::new(Mutex::new(antdock::toggle::install_listener()));
-    eprintln!("switcher: 启动");
+    antdock::logging::init();
+    tracing::info!("switcher: 启动");
     // 单实例保护：已有实例存活 → 新实例直接退出（正常情况下 Dock 是唯一的拉起方）
     if !antdock::instance::claim("antdock-switcher") {
         return Ok(());
@@ -1019,7 +1020,7 @@ fn main() -> Result<(), iced_exwlshell::Error> {
         // 非常驻布局 Background 启动不建表面，几何随便给（用展示几何占位）
         (config::panel_surface(&panel_cfg).0, Margin::default())
     });
-    eprintln!(
+    tracing::info!(
         "switcher: 常驻表面 = {resident}（{}）",
         if resident { "启动即建，收在屏幕外" } else { "呼出时建" }
     );

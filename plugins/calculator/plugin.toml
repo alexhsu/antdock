@@ -1,0 +1,4 @@
+name = "计算器"
+version = "0.1.0"
+kind = "launcher"
+icon = "accessories-calculator"

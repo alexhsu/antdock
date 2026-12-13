@@ -7,29 +7,39 @@
 //! 应用索引在呼出时于后台线程重扫，不挡显示。
 //!
 //! 输入即过滤，↑↓ 选择、回车打开选中的那一项（和切换器一个交互）。
+//!
+//! 列表里除了应用还有 Lua 插件交回的东西（见 antdock::plugin）：输入框下面直接给出的
+//! 答案（算式的结果，回车复制）、插件的结果行（带命令的直接执行，不带的回调插件）。
+//! 插件各占一个线程，这边只发请求、收答复——应用是现成的所以先列出来，插件的答复
+//! 到了就插进去（见 `antdock::plugin::panel`）。
 
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use iced::widget::{button, column, container, row, scrollable, space, text, text_input};
 use iced::{Background, Border, Color, Element, Length, Subscription, Task};
 use iced_exwlshell::daemon;
 use iced_exwlshell::reexport::{
-    KeyboardInteractivity, Layer, LayerSize, Margin, NewLayerShellSettings, OutputOption,
+    KeyboardInteractivity, Layer, NewLayerShellSettings, OutputOption,
 };
 use iced_exwlshell::settings::{ExWlSettings, LayerShellSettings, StartMode};
 use iced_exwlshell::to_exwlshell_message;
 
-use antdock::apps::{self, DesktopApp};
+use antdock::apps::{self, DesktopApp, WinIcons};
 use antdock::config::{self, Config, PanelConfig};
+use antdock::plugin::panel::{Item, ItemKey};
+use antdock::plugin;
 use antdock::style::{
-    app_icon, glyph, hairline, kbd_chip, list_row, panel, panel_radii, text_style, Glyph, BG_PANEL, SELECTED,
-    SIZE_BODY, SIZE_CAPTION, SIZE_DISPLAY, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY,
+    app_icon, glyph, hairline, icon, kbd_chip, list_row, panel, panel_radii, tile, Glyph, ACCENT,
+    BG_PANEL, DANGER, SELECTED, SIZE_BODY, SIZE_CAPTION, SIZE_DISPLAY, SIZE_LABEL, TEXT_PRIMARY, TEXT_SECONDARY,
+    TEXT_TERTIARY,
 };
 
 fn main() -> Result<(), iced_exwlshell::Error> {
     // 先装 SIGUSR1 处理：装上之前来的信号会按默认行为杀掉进程
     let toggle = Arc::new(Mutex::new(antdock::toggle::install_listener()));
+    antdock::logging::init();
     let (rescan_tx, rescan_rx) = std::sync::mpsc::channel();
     let rescan_rx = Arc::new(Mutex::new(rescan_rx));
     let panel_cfg = Config::load().runner;
@@ -52,13 +62,20 @@ fn main() -> Result<(), iced_exwlshell::Error> {
     .run()
 }
 
+/// 列表里图标位的边长（应用图标、插件图标都是这个数）
+const ROW_ICON: f32 = 32.0;
+
 struct Launcher {
     /// 面板几何（表面比面板大一圈投影带，圆角也按位置定，见 view）
     cfg: PanelConfig,
     apps: Vec<DesktopApp>,
+    /// 插件结果行写的是主题图标名时，按它到图标主题里去找（带缓存）
+    win_icons: WinIcons,
     query: String,
     /// 选中的行号（↑↓ 选择，回车打开）
     selected: usize,
+    /// 选中的是哪一行：结果陆续到了，行的位置会变，记着它才跟得住（见 `cursor`）
+    selected_key: Option<ItemKey>,
     /// 面板表面（None = 隐藏中；常驻进程按需建/关，见 `show` / `hide`）
     surface: Option<iced::window::Id>,
     /// 关闭已请求、Closed 事件没到：期间视图画空
@@ -68,6 +85,13 @@ struct Launcher {
     /// 后台重扫应用索引的接收端（呼出时触发一次，见 `show`）
     rescan: Arc<Mutex<Receiver<Vec<DesktopApp>>>>,
     rescan_tx: Sender<Vec<DesktopApp>>,
+    /// 插件：在跑的有哪些、这次查询各自答了什么
+    plugins: plugin::panel::Panel,
+    /// 面板上此刻的行（答案、插件的结果、应用）。每次 update 之后重算一遍存在这儿：
+    /// 画界面时各行借用的是这里的数据，不是哪个函数里的临时变量
+    items: Vec<Item>,
+    /// 直接答案回车时出错的原因（比如系统里没有 wl-copy）：写在答案那一行
+    answer_error: Option<String>,
 }
 
 static INPUT_ID: std::sync::LazyLock<iced::widget::Id> =
@@ -85,7 +109,10 @@ enum Message {
     /// 后台重扫出的应用索引
     Rescan(Vec<DesktopApp>),
     QueryChanged(String),
-    Launch(DesktopApp),
+    /// 选中了一项（回车或点了它）：应用、插件的答案、插件的结果行
+    Pick(Item),
+    /// 插件的答复通道里有东西了（订阅流轮到的）
+    PluginReply,
     KeyPressed(iced::keyboard::Key),
     Tick,
 }
@@ -113,6 +140,19 @@ fn toggle_stream(rx: Arc<Mutex<Receiver<u8>>>) -> impl iced::futures::Stream<Ite
     })
 }
 
+/// 插件答复的信号灯轮询流（25ms 一拍，和控制信号同一个办法）：灯亮了（有新答复）就发一个
+/// 消息，答复本身还是等 `update` 来取（`settle_plugins`）。这里**只看灯、不碰答复通道**——
+/// 标准库的通道没有「偷看」，伸进去就等于把答复取走，第一版就这么把插件的答复吃掉了
+fn plugin_stream(notify: plugin::Notify) -> impl iced::futures::Stream<Item = Message> {
+    iced::stream::channel(8, async move |mut output| {
+        let mut seen = 0;
+        loop {
+            futures_timer::Delay::new(std::time::Duration::from_millis(25)).await;
+            notify.notice(&mut seen, || output.try_send(Message::PluginReply).is_ok());
+        }
+    })
+}
+
 impl Launcher {
     fn new(
         cfg: PanelConfig,
@@ -124,13 +164,19 @@ impl Launcher {
             Self {
                 cfg,
                 apps: apps::scan(),
+                win_icons: WinIcons::scan(),
                 query: String::new(),
                 selected: 0,
+                selected_key: None,
                 surface: None,
                 closing: false,
                 toggle,
                 rescan,
                 rescan_tx,
+                // 现在就把插件加载起来（加载在各插件自己的线程上）：第一次呼出时它们已经就绪
+                plugins: plugin::panel::Panel::new(),
+                items: Vec::new(),
+                answer_error: None,
             },
             Task::none(),
         )
@@ -147,6 +193,10 @@ impl Launcher {
         let (anchor, size) = config::panel_surface(&self.cfg);
         self.query.clear();
         self.selected = 0;
+        self.selected_key = None;
+        self.answer_error = None;
+        // 面板藏着的时候装进来的、改过的插件，这次呼出就用上
+        self.plugins.sync();
         let id = iced::window::Id::unique();
         self.surface = Some(id);
         self.closing = false;
@@ -195,19 +245,22 @@ impl Launcher {
                 }
                 _ => None,
             }),
-            // 面板显示着才需要节拍（重新聚焦，防焦点丢失）；隐藏时零开销
+            // 面板显示着才需要节拍（重新聚焦，防焦点丢失）和插件答复的信号灯；隐藏时零开销
             if self.surface.is_some() {
-                Subscription::run(|| {
-                    iced::stream::channel(
-                        8,
-                        async |mut output: iced::futures::channel::mpsc::Sender<Message>| {
-                            loop {
-                                futures_timer::Delay::new(std::time::Duration::from_millis(250)).await;
-                                let _ = output.try_send(Message::Tick);
-                            }
-                        },
-                    )
-                })
+                Subscription::batch([
+                    Subscription::run(|| {
+                        iced::stream::channel(
+                            8,
+                            async |mut output: iced::futures::channel::mpsc::Sender<Message>| {
+                                loop {
+                                    futures_timer::Delay::new(std::time::Duration::from_millis(250)).await;
+                                    let _ = output.try_send(Message::Tick);
+                                }
+                            },
+                        )
+                    }),
+                    Subscription::run_with(self.plugins.notify(), |notify| plugin_stream(notify.clone())),
+                ])
             } else {
                 Subscription::none()
             },
@@ -221,23 +274,77 @@ impl Launcher {
         ])
     }
 
-    fn matched(&self) -> Vec<&DesktopApp> {
-        let q = self.query.to_lowercase();
-        self.apps.iter().filter(|a| apps::matches(a, &q)).take(12).collect()
+    /// 面板上此刻的行：答案、插件的结果、应用（见 `antdock::plugin::panel::Panel::items`）
+    fn items(&self) -> &[Item] {
+        &self.items
     }
 
-    /// 回车：打开选中的那一项（没有选择时是第一项；空查询什么都不做）
+    /// 选中项的行号：记着的那一行还在就跟着它，不在就停在原来的行号上
+    fn cursor(&self, items: &[Item]) -> usize {
+        plugin::panel::cursor(items, self.selected, self.selected_key.as_ref())
+    }
+
+    /// 回车：对选中的那一项（没选过就是第一项）执行它的动作；空查询什么都不做
     fn submit(&self) -> Message {
         if self.query.is_empty() {
             return Message::Tick;
         }
-        self.matched()
-            .get(self.selected)
-            .map(|a| Message::Launch(DesktopApp::clone(a)))
-            .unwrap_or(Message::Tick)
+        let items = self.items();
+        items.get(self.cursor(items)).map(|item| Message::Pick(item.clone())).unwrap_or(Message::Tick)
+    }
+
+    /// 插件那边的事：答复收进来；插件说「关掉面板」（回车之后）就关
+    fn settle_plugins(&mut self) -> Task<Message> {
+        for decision in self.plugins.drain(Instant::now()) {
+            if decision.close {
+                return self.hide();
+            }
+        }
+        Task::none()
+    }
+
+    /// 对一项执行它的动作：应用就启动；答案就复制（然后关面板）；结果行带命令的
+    /// 直接执行，不带的交给插件处理（面板关不关等它答复）
+    fn pick(&mut self, item: Item) -> Task<Message> {
+        match item {
+            Item::App(app) => {
+                // spawn 会等几毫秒，等 systemd 把应用挪进它自己的scope；面板随即隐藏（进程留着）
+                if let Err(e) = antdock::launch::spawn(&app.id, &app.exec) {
+                    tracing::error!("launcher: 启动 {} 失败：{e}", app.name);
+                }
+                return self.hide();
+            }
+            Item::Answer { answer, .. } => {
+                if let Some(text) = &answer.copy {
+                    if let Err(e) = antdock::clipboard::copy(text) {
+                        // 复制不了（多半是系统里没装 wl-copy）：面板留着，把原因写在答案那一行
+                        self.answer_error = Some(e);
+                        return Task::none();
+                    }
+                }
+                return self.hide();
+            }
+            Item::Row { plugin, row } => {
+                if let Some(command) = row.command {
+                    if let Err(e) = antdock::launch::spawn(&format!("antdock-plugin-{plugin}"), &command) {
+                        tracing::warn!("launcher: 插件 {plugin} 的命令没能启动：{e}");
+                    }
+                    return self.hide();
+                }
+                self.plugins.activate(&plugin, &row.id);
+            }
+        }
+        Task::none()
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.handle(message);
+        // 这一下有没有改到行（输入变了、插件的答复到了、应用索引换了）都重算：反正很便宜
+        self.items = self.plugins.items(&self.apps);
+        task
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Toggle => {
                 if self.surface.is_none() {
@@ -255,32 +362,35 @@ impl Launcher {
                 if self.surface == Some(id) {
                     self.surface = None;
                     self.closing = false;
-                    eprintln!("launcher: 面板已隐藏");
+                    tracing::info!("launcher: 面板已隐藏");
                 }
             }
             Message::Rescan(apps) => self.apps = apps,
             Message::QueryChanged(q) => {
                 self.query = q;
                 self.selected = 0;
+                self.selected_key = None;
+                self.answer_error = None;
+                self.plugins.ask(&self.query);
             }
-            Message::Launch(app) => {
-                // spawn 会等几毫秒，等 systemd 把应用挪进它自己的scope；面板随即隐藏（进程留着）
-                if let Err(e) = antdock::launch::spawn(&app.id, &app.exec) {
-                    eprintln!("launcher: 启动 {} 失败：{e}", app.name);
-                }
-                return self.hide();
-            }
+            Message::PluginReply => return self.settle_plugins(),
+            Message::Pick(item) => return self.pick(item),
             Message::KeyPressed(key) => {
-                let n = self.matched().len();
-                match key {
-                    iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape) => return self.hide(),
-                    iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowDown) if n > 0 => {
-                        self.selected = (self.selected + 1).min(n - 1);
-                    }
-                    iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowUp) => {
-                        self.selected = self.selected.saturating_sub(1);
-                    }
-                    _ => {}
+                // 先算出现在的位置、放开对行的借用，再改选中的那一行
+                let (n, at) = {
+                    let items = self.items();
+                    (items.len(), self.cursor(items))
+                };
+                use iced::keyboard::key::Named;
+                let move_to = match key {
+                    iced::keyboard::Key::Named(Named::Escape) => return self.hide(),
+                    iced::keyboard::Key::Named(Named::ArrowDown) if n > 0 => Some((at + 1).min(n - 1)),
+                    iced::keyboard::Key::Named(Named::ArrowUp) => Some(at.saturating_sub(1)),
+                    _ => None,
+                };
+                if let Some(selected) = move_to {
+                    self.selected = selected;
+                    self.selected_key = self.items.get(selected).map(Item::key);
                 }
             }
             Message::Tick => {
@@ -290,8 +400,11 @@ impl Launcher {
                         self.apps = apps;
                     }
                 }
+                // 开关拨了、插件文件改了、出错记录被清了：该跑的插件对一遍
+                self.plugins.sync();
+                let settled = self.settle_plugins();
                 // 重新聚焦（防止启动早期焦点丢失）
-                return iced::widget::operation::focus(INPUT_ID.clone());
+                return Task::batch([settled, iced::widget::operation::focus(INPUT_ID.clone())]);
             }
             // 其余是 to_exwlshell_message 生成的 layer-shell 动作：运行时截下转成动作了，
             // 到不了这里
@@ -305,13 +418,13 @@ impl Launcher {
         if self.closing || Some(window) != self.surface {
             return space::vertical().width(Length::Fill).height(Length::Fill).into();
         }
-        let results = self.matched();
-        let selected = self.selected.min(results.len().saturating_sub(1));
+        let items = &self.items;
+        let selected = self.cursor(items);
         let typing = !self.query.is_empty();
 
         // 搜索行：前导的字形在输入时变琥珀色（设计稿的 Typing 状态）
         let search = row![
-            glyph(Glyph::Search, 20.0, if typing { antdock::style::ACCENT } else { TEXT_TERTIARY }),
+            glyph(Glyph::Search, 20.0, if typing { ACCENT } else { TEXT_TERTIARY }),
             text_input("搜索应用…", &self.query)
                 .id(INPUT_ID.clone())
                 .on_input(Message::QueryChanged)
@@ -334,9 +447,9 @@ impl Launcher {
         .width(Length::Fill);
 
         // 结果列表；没输入或没结果时给出下一步提示
-        let list: Element<'_, Message> = if results.is_empty() {
+        let list: Element<'_, Message> = if items.is_empty() {
             let (title, detail) = if typing {
-                ("没有匹配的应用", format!("没有找到 “{}” · 换个关键词试试，或按 Esc 关闭", self.query))
+                ("没有匹配的结果", format!("没有找到 “{}” · 换个关键词试试，或按 Esc 关闭", self.query))
             } else {
                 ("没有找到应用", String::from("应用的索引是空的，过一会再试"))
             };
@@ -360,23 +473,47 @@ impl Launcher {
             .align_y(iced::Alignment::Center)
             .into()
         } else {
+            let hint = |s: String| -> Element<'_, Message> { text(s).size(SIZE_CAPTION).color(TEXT_TERTIARY).into() };
             let mut rows: Vec<Element<'_, Message>> = Vec::new();
-            for (i, app) in results.iter().enumerate() {
+            for (i, item) in items.iter().enumerate() {
                 let is_selected = i == selected;
-                let mut line = row![app_icon(app, 32.0), text(&app.name).size(SIZE_BODY)]
+                // 左边是图标位和文字，右边推到底：说明文字，选中时再一枚回车提示（设计稿的 Active 状态）
+                let mut line = row![]
                     .spacing(12)
                     // 按钮不居中子控件：行自己撑满按钮的高度，align_y 才有居中的余地
                     .height(Length::Fill)
                     .align_y(iced::Alignment::Center);
-                line = line.push(space::horizontal());
-                line = line.push(text("应用").size(SIZE_CAPTION).color(TEXT_TERTIARY));
+                match item {
+                    Item::App(app) => {
+                        line = line.push(app_icon(app, ROW_ICON)).push(text(app.name.as_str()).size(SIZE_BODY));
+                        line = line.push(space::horizontal()).push(hint(String::from("应用")));
+                    }
+                    Item::Answer { plugin, answer } => {
+                        line = line
+                            .push(tile(text("=").size(SIZE_BODY).color(ACCENT).into(), ROW_ICON))
+                            .push(text(answer.text.as_str()).size(SIZE_DISPLAY).color(TEXT_PRIMARY));
+                        let note = match (&answer.copy, &self.answer_error) {
+                            (_, Some(err)) => text(err.as_str()).size(SIZE_CAPTION).color(DANGER).into(),
+                            (Some(_), None) => hint(String::from("回车复制")),
+                            (None, None) => hint(self.plugins.name_of(plugin).to_string()),
+                        };
+                        line = line.push(space::horizontal()).push(note);
+                    }
+                    Item::Row { plugin, row } => {
+                        let mut words = column![text(row.title.as_str()).size(SIZE_BODY)].spacing(2);
+                        if let Some(subtitle) = &row.subtitle {
+                            words = words.push(text(subtitle.as_str()).size(SIZE_CAPTION).color(TEXT_TERTIARY));
+                        }
+                        line = line.push(self.row_icon(&row.icon, &row.title)).push(words);
+                        line = line.push(space::horizontal()).push(hint(self.plugins.name_of(plugin).to_string()));
+                    }
+                }
                 if is_selected {
-                    // 选中的行多一枚回车提示（设计稿的 Active 状态）
                     line = line.push(kbd_chip("↵"));
                 }
                 rows.push(
                     button(line)
-                        .on_press(Message::Launch(DesktopApp::clone(app)))
+                        .on_press(Message::Pick(item.clone()))
                         .style(move |_t, status| list_row(is_selected, status == button::Status::Hovered))
                         .width(Length::Fill)
                         .height(Length::Fixed(52.0))
@@ -396,7 +533,7 @@ impl Launcher {
             kbd_chip("Esc"),
             hint("关闭"),
             space::horizontal(),
-            text(format!("{} 个结果", results.len())).size(SIZE_CAPTION).color(TEXT_TERTIARY),
+            text(format!("{} 个结果", items.len())).size(SIZE_CAPTION).color(TEXT_TERTIARY),
         ]
         .padding([0, 20])
         .height(Length::Fixed(44.0))
@@ -416,8 +553,133 @@ impl Launcher {
             .into()
     }
 
+    /// 插件结果行的图标位：插件给的一个字 / 主题图标 / 图片文件；没给就放标题的第一个字
+    fn row_icon<'a>(&'a self, icon_spec: &'a Option<plugin::Icon>, title: &'a str) -> Element<'a, Message> {
+        let letter = |color| tile(text(title.chars().next().unwrap_or('?')).size(SIZE_LABEL).color(color).into(), ROW_ICON);
+        match icon_spec {
+            Some(plugin::Icon::Text(t)) => tile(text(t.as_str()).size(SIZE_LABEL).color(TEXT_PRIMARY).into(), ROW_ICON),
+            Some(plugin::Icon::Theme(name)) => {
+                let path = self.win_icons.named(name);
+                icon(path.as_deref(), title, ROW_ICON)
+            }
+            Some(plugin::Icon::File(path)) => icon(Some(path.as_path()), title, ROW_ICON),
+            None => letter(TEXT_SECONDARY),
+        }
+    }
+
     /// 表面本身透明，面板底色由 view 里的 container 画
     fn style(_l: &Launcher, _theme: &iced::Theme) -> iced::theme::Style {
         iced::theme::Style { background_color: Color::TRANSPARENT, text_color: TEXT_PRIMARY }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 画一遍面板上的每一种行（答案、插件结果行的各种图标、应用），每一行都当一次选中项。
+    /// 只保证搭视图不出 panic：真正的渲染得开面板才看得到
+    #[test]
+    fn the_view_builds_every_kind_of_row() {
+        let root = std::env::temp_dir().join(format!("antdock-launcher-view-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("mine");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(plugin::MANIFEST), "name = \"我的\"\nkind = \"launcher\"\n").unwrap();
+        std::fs::write(dir.join("main.lua"), "return { query = function(t)\n  if t == '= x' then return { answer = { text = '= 42', copy = '42' } } end\n  return {\n    { id = 'letter', title = '一个字当图标', icon = { text = '搜' } },\n    { id = 'theme', title = '主题图标', subtitle = '带说明', icon = { name = 'web-browser' } },\n    { id = 'none', title = '没有图标' },\n    { id = 'bare', title = '只写了一句', icon = 'web-browser' },\n    { id = 'file', title = '图片文件', icon = 'logo.png' },\n    { id = 'cmd', title = '带命令', command = 'echo hi' },\n  }\nend }\n").unwrap();
+        let (rescan_tx, rescan_rx) = std::sync::mpsc::channel();
+        let (mut launcher, _) = Launcher::new(
+            Config::default().runner,
+            Arc::new(Mutex::new(std::sync::mpsc::channel().1)),
+            rescan_tx,
+            Arc::new(Mutex::new(rescan_rx)),
+        );
+        let mine = plugin::Plugin {
+            id: String::from("mine"),
+            dir,
+            builtin: false,
+            manifest: Some(plugin::Manifest {
+                name: String::from("我的"),
+                version: String::new(),
+                kind: plugin::Kind::Launcher,
+                keyword: None,
+                entry: String::from("main.lua"),
+                icon: None,
+                width: 96,
+                timer_ms: 0,
+            }),
+            error: None,
+        };
+        launcher.plugins.reconcile(vec![mine], &[], &root);
+
+        // 和真面板一个走法：插件线程拨信号灯 → 订阅流发 PluginReply → update 去取答复、重算行。
+        // 订阅流只许看灯：第一版它自己去通道里「偷看」，把答复取走丢了，插件全被当成「没有响应」
+        fn settle(launcher: &mut Launcher, notify: &plugin::Notify, seen: &mut u64) {
+            let limit = Instant::now() + std::time::Duration::from_secs(10);
+            while launcher.plugins.waiting() > 0 && Instant::now() < limit {
+                notify.notice(seen, || {
+                    let _ = launcher.update(Message::PluginReply);
+                    true
+                });
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        // 和 QueryChanged 一个做法：输入变了，选中项回到第一行
+        fn ask(launcher: &mut Launcher, notify: &plugin::Notify, seen: &mut u64, text: &str) {
+            launcher.query = text.to_string();
+            launcher.selected = 0;
+            launcher.selected_key = None;
+            launcher.plugins.ask(text);
+            settle(launcher, notify, seen);
+        }
+        let notify = launcher.plugins.notify();
+        let mut seen = 0;
+        let window = iced::window::Id::unique();
+        launcher.surface = Some(window);
+        let (py_full, py_initial) = apps::pinyin_index("app");
+        let (py_name, py_name_i) = apps::pinyin_index("应用");
+        launcher.apps = vec![DesktopApp {
+            id: String::from("app"),
+            name: String::from("应用"),
+            exec: String::new(),
+            icon: None,
+            lower: String::from("app"),
+            py_full,
+            py_initial,
+            py_name,
+            py_name_i,
+        }];
+
+        ask(&mut launcher, &notify, &mut seen, "x");
+        assert_eq!(launcher.items.len(), 6);
+        // 行从少到多，每一行都当一次选中项：各搭一遍
+        for count in 0..=launcher.items.len() {
+            launcher.items.truncate(count);
+            for selected in 0..count {
+                launcher.selected = selected;
+                launcher.selected_key = None;
+                let _ = launcher.view(window);
+            }
+        }
+        // 方向键在行之间走：选中的那一行跟着变，不越界
+        ask(&mut launcher, &notify, &mut seen, "x");
+        launcher.update(Message::KeyPressed(iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowDown)));
+        assert_eq!(launcher.selected, 1);
+        launcher.update(Message::KeyPressed(iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowUp)));
+        launcher.update(Message::KeyPressed(iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowUp)));
+        assert_eq!(launcher.selected, 0);
+        let _ = launcher.view(window);
+
+        ask(&mut launcher, &notify, &mut seen, "= x");
+        assert!(matches!(launcher.items.first(), Some(Item::Answer { .. })));
+        let _ = launcher.view(window);
+        // 复制失败的原因写在答案那一行
+        launcher.answer_error = Some(String::from("系统里没有 wl-copy"));
+        let _ = launcher.view(window);
+
+        // 隐藏中：视图是空的
+        launcher.surface = None;
+        let _ = launcher.view(window);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

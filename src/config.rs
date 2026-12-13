@@ -26,11 +26,16 @@ fn section_len(n: usize) -> f32 {
 }
 
 /// 居中显示时 dock 的内容长度（逻辑像素）：内边距 24 + 各栏 + 间距。
-/// 没有固定栏时连分隔线一起省掉
-pub fn dock_content_length(pins: usize, wins: usize) -> f32 {
+/// 没有固定栏时连分隔线一起省掉。`widgets` 是小部件区域的总长（各块宽度 +
+/// 块间间距，见 `Dock::widgets_arg`）：它前面也有一道分隔线（两段行距 + 1px
+/// 线），尾上那段行距就是原有的「窗口栏到控制按钮」那段
+pub fn dock_content_length(pins: usize, wins: usize, widgets: f32) -> f32 {
     let mut len = 24.0 + CONTROLS_LEN + ITEM_GAP + section_len(wins);
     if pins > 0 {
         len += ITEM_GAP + 1.0 + ITEM_GAP + section_len(pins);
+    }
+    if widgets > 0.0 {
+        len += ITEM_GAP + 1.0 + ITEM_GAP + widgets;
     }
     len
 }
@@ -265,12 +270,35 @@ impl Default for PanelConfig {
     }
 }
 
+/// 插件（`[plugins]`）
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PluginsConfig {
+    /// 用户关掉的插件（插件文件夹的名字）；没在这里的就是开着的
+    pub disabled: Vec<String>,
+}
+
+impl PluginsConfig {
+    /// 这个插件有没有被关掉
+    pub fn is_disabled(&self, id: &str) -> bool {
+        self.disabled.iter().any(|d| d == id)
+    }
+
+    /// 打开 / 关闭一个插件
+    pub fn set_disabled(&mut self, id: &str, disabled: bool) {
+        self.disabled.retain(|d| d != id);
+        if disabled {
+            self.disabled.push(id.to_string());
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub dock: DockConfig,
     /// 启动器
     pub runner: PanelConfig,
     pub switcher: PanelConfig,
+    pub plugins: PluginsConfig,
 }
 
 impl Default for Config {
@@ -280,6 +308,7 @@ impl Default for Config {
             runner: PanelConfig::default(),
             // 切换器要列窗口，默认高一些
             switcher: PanelConfig { height: 360, ..PanelConfig::default() },
+            plugins: PluginsConfig::default(),
         }
     }
 }
@@ -325,7 +354,7 @@ impl Config {
             Ok(text) => Config::parse(&text),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
             Err(e) => {
-                eprintln!("antdock: 无法读取配置文件 {}：{e}，本次使用默认值", path.display());
+                tracing::warn!("antdock: 无法读取配置文件 {}：{e}，本次使用默认值", path.display());
                 Config::default()
             }
         }
@@ -338,7 +367,7 @@ impl Config {
         let root: toml::Value = match toml::from_str(text) {
             Ok(v) => v,
             Err(e) => {
-                eprintln!("antdock: 配置文件不是合法 TOML，本次使用默认值：{e}");
+                tracing::warn!("antdock: 配置文件不是合法 TOML，本次使用默认值：{e}");
                 return cfg;
             }
         };
@@ -363,12 +392,14 @@ impl Config {
 
         apply_panel(&mut cfg.runner, &root, "runner");
         apply_panel(&mut cfg.switcher, &root, "switcher");
+        cfg.plugins = PluginsConfig::parse(&root);
         cfg
     }
 
     /// 序列化为带说明注释的 TOML
     pub fn to_toml(&self) -> String {
         let d = &self.dock;
+        let plugin_dir = crate::plugin::user_dir();
         let pins = match &d.pins {
             // 自动选择不落盘：写进文件就成了按名单维护，系统默认程序再变也不跟了
             Pins::Auto => String::new(),
@@ -401,7 +432,17 @@ impl Config {
              # commit_delay_ms：Alt+Tab 快速点按（松手比切换器面板建出来还快）时，\n\
              # 面板就绪后等多久没动静就自动切换。按住 Alt 慢慢挑不受它影响——那种情况\n\
              # 一直等到 Alt 松开才切。\n\
-             commit_delay_ms = {switcher_commit_delay}\n",
+             commit_delay_ms = {switcher_commit_delay}\n\n\
+             [plugins]\n\
+             # disabled：关掉的插件，填插件文件夹的名字。不写 = 插件目录里的插件全都开着。\n\
+             # 插件放在 {plugin_dir}，格式见项目 README。\n\
+             {plugins_disabled}",
+            plugin_dir = plugin_dir.display(),
+            plugins_disabled = if self.plugins.disabled.is_empty() {
+                String::from("# disabled = [\"example\"]\n")
+            } else {
+                format!("disabled = {}\n", toml_array(&self.plugins.disabled))
+            },
             dock_edge = d.edge.as_str(),
             dock_align = d.align.as_str(),
             dock_thickness = d.thickness,
@@ -453,6 +494,27 @@ fn apply_panel(p: &mut PanelConfig, root: &toml::Value, section: &str) {
     if let Some(v) = int_field(root, section, "commit_delay_ms") {
         // 0 也不拦：就是不防抖（松开立刻提交，连按会被误切换）
         p.commit_delay_ms = clamp(v, (0, 2000));
+    }
+}
+
+/// `[plugins] disabled`：字符串数组。整个字段不是数组、或者里面混了不是字符串的项 →
+/// 当作没写（全都开着）；空串和重复的项丢掉
+impl PluginsConfig {
+    fn parse(root: &toml::Value) -> PluginsConfig {
+        let Some(toml::Value::Array(items)) = field(root, "plugins", "disabled") else {
+            return PluginsConfig::default();
+        };
+        let mut ids: Vec<String> = Vec::new();
+        for item in items {
+            let toml::Value::String(id) = item else {
+                return PluginsConfig::default();
+            };
+            let id = id.trim();
+            if !id.is_empty() && !ids.iter().any(|known| known == id) {
+                ids.push(id.to_string());
+            }
+        }
+        PluginsConfig { disabled: ids }
     }
 }
 
@@ -539,7 +601,7 @@ pub const TOOLTIP_WIDTH: u32 = 196;
 /// Dock 表面的 layer 几何。`pins` / `wins` 是固定栏和窗口栏的图标数：
 /// 居中显示时长度跟着内容走（上限 `center_size`，超过的部分滚动），
 /// 占满显示时长度照旧占满整条边
-pub fn dock_layer(d: &DockConfig, pins: usize, wins: usize) -> (Anchor, LayerSize, i32) {
+pub fn dock_layer(d: &DockConfig, pins: usize, wins: usize, widgets: f32) -> (Anchor, LayerSize, i32) {
     let edge = match d.edge {
         Edge::Top => Anchor::Top,
         Edge::Bottom => Anchor::Bottom,
@@ -550,7 +612,7 @@ pub fn dock_layer(d: &DockConfig, pins: usize, wins: usize) -> (Anchor, LayerSiz
     // 表面 = 条 + 朝内侧的气泡带；条本身贴着屏幕边
     let depth = d.thickness + TOOLTIP_WIDTH;
     let length = if d.align == Align::Center {
-        dock_content_length(pins, wins).min(d.center_size as f32).round() as u32
+        dock_content_length(pins, wins, widgets).min(d.center_size as f32).round() as u32
     } else {
         d.center_size
     };
@@ -834,12 +896,21 @@ height = -20
 
     #[test]
     fn reorder_follows_the_shown_apps_and_keeps_unshown_ones_behind_their_predecessor() {
-        let app = |id: &str| DesktopApp {
-            id: id.to_string(),
-            name: id.to_string(),
-            exec: String::new(),
-            icon: None,
-            lower: id.to_lowercase(),
+        let app = |id: &str| {
+            let lower = id.to_lowercase();
+            let (py_full, py_initial) = apps::pinyin_index(&lower);
+            let (py_name, py_name_i) = apps::pinyin_index(&lower);
+            DesktopApp {
+                id: id.to_string(),
+                name: id.to_string(),
+                exec: String::new(),
+                icon: None,
+                lower,
+                py_full,
+                py_initial,
+                py_name,
+                py_name_i,
+            }
         };
         let apps = [app("a"), app("b"), app("c")];
         let ids = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -918,24 +989,30 @@ center_width = 500
         let (top, bottom) = (Anchor::Top, Anchor::Bottom);
         // 表面比条厚：多出的一条是朝屏幕内侧的气泡带
         assert_eq!(
-            dock_layer(&fill(Edge::Bottom), 2, 3),
+            dock_layer(&fill(Edge::Bottom), 2, 3, 0.0),
             (bottom | left | right, LayerSize::fill_width(72 + TOOLTIP_WIDTH), 72)
         );
         assert_eq!(
-            dock_layer(&fill(Edge::Left), 2, 3),
+            dock_layer(&fill(Edge::Left), 2, 3, 0.0),
             (left | top | bottom, LayerSize::fill_height(72 + TOOLTIP_WIDTH), 72)
         );
 
         // 居中显示浮起来（离边 4px），独占区把这条缝也算上；长度跟着内容走：
         // 24 内边距 + 控制按钮 128 + 间距 8 + 窗口栏，再叠加固定栏（8 + 分隔线 1 + 8）
         let centered = |edge| DockConfig { edge, align: Align::Center, ..DockConfig::default() };
-        let len = dock_content_length(5, 3).round() as u32;
+        // 小部件区域（120 + 分隔线）也计入长度
+        let len = dock_content_length(5, 3, 0.0).round() as u32;
         assert_eq!(
-            dock_layer(&centered(Edge::Top), 5, 3),
+            dock_content_length(5, 3, 120.0),
+            dock_content_length(5, 3, 0.0) + 8.0 + 1.0 + 8.0 + 120.0,
+            "小部件区域 = 行距 + 分隔线 + 行距 + 块宽"
+        );
+        assert_eq!(
+            dock_layer(&centered(Edge::Top), 5, 3, 0.0),
             (top, LayerSize::px(len, 72 + TOOLTIP_WIDTH), 72 + DOCK_FLOAT_GAP)
         );
         assert_eq!(
-            dock_layer(&centered(Edge::Left), 5, 3),
+            dock_layer(&centered(Edge::Left), 5, 3, 0.0),
             (left, LayerSize::px(72 + TOOLTIP_WIDTH, len), 72 + DOCK_FLOAT_GAP)
         );
         assert!(len < 800, "5 个固定 + 3 个窗口的内容长度不该触到 800 的上限：{len}");
@@ -943,9 +1020,9 @@ center_width = 500
         // 内容超过居中长度上限：长度封顶，多出的靠滚动；占满模式长度照旧与数量无关
         let mut many = centered(Edge::Top);
         many.center_size = 400;
-        assert_eq!(dock_layer(&many, 5, 3).1, LayerSize::px(400, 72 + TOOLTIP_WIDTH));
+        assert_eq!(dock_layer(&many, 5, 3, 0.0).1, LayerSize::px(400, 72 + TOOLTIP_WIDTH));
         assert_eq!(
-            dock_layer(&fill(Edge::Bottom), 30, 30).1,
+            dock_layer(&fill(Edge::Bottom), 30, 30, 0.0).1,
             LayerSize::fill_width(72 + TOOLTIP_WIDTH)
         );
     }

@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use pinyin::{Pinyin, ToPinyin};
+
 #[derive(Clone, Debug)]
 pub struct DesktopApp {
     /// desktop 文件名（去扩展名），如 "firefox"
@@ -17,6 +19,16 @@ pub struct DesktopApp {
     pub icon: Option<PathBuf>,
     /// 小写名称/别名，供匹配
     pub lower: String,
+    /// 全拼索引（小写）：中文字换成整段拼音、其余字符原样，
+    /// "Dolphin 文件管理器" → "dolphinwenjianguanliqi"。扫描时建好（见 [`pinyin_blob`]）
+    pub py_full: String,
+    /// 拼音首字母索引（小写）：中文字换成首字母、其余原样，同上 → "dolphinwjglq"
+    pub py_initial: String,
+    /// 显示名（不含别名/注释）的全拼索引：名字里的拼音命中要比别名里的排得靠前，
+    /// 「wenji」对 Dolphin（名字就是 …文件管理器）该压过 Ark（只是别名里有）
+    pub py_name: String,
+    /// 显示名的拼音首字母索引
+    pub py_name_i: String,
 }
 
 /// 查找表里登记的一个应用：窗口的类名对上它之后，图标取它的 `Icon=`，
@@ -100,6 +112,12 @@ impl WinIcons {
     /// 路径区分大小写，按原文比对（Linux 的文件名是区分大小写的）
     pub fn app_by_exec(&self, path: &str) -> Option<&str> {
         self.by_exec.get(path).map(|app| app.id.as_str())
+    }
+
+    /// 按名字找一个图标（插件清单里的 `icon`、插件结果行里的 `icon = { name = … }`）：
+    /// 绝对路径直接用那个文件，否则在各图标主题里找。找不到返回 None，结果连「找不到」一起缓存
+    pub fn named(&self, name: &str) -> Option<PathBuf> {
+        self.resolve(&format!("icon:{name}"), name)
     }
 
     /// 解析 `Icon=` 值（主题图标名或绝对路径），结果连「找不到」一起缓存
@@ -762,13 +780,41 @@ fn parse(id: &str, path: &Path, themes: &[String]) -> Option<DesktopApp> {
         }
     }
     let icon = kv.get("Icon").and_then(|n| find_icon(n, themes));
+    let (py_full, py_initial) = pinyin_index(&lower);
+    let name_lower = name.to_lowercase();
+    let (py_name, py_name_i) = pinyin_index(&name_lower);
     Some(DesktopApp {
         id: id.to_string(),
         name,
         exec: strip_field_codes(&exec),
         icon,
         lower,
+        py_full,
+        py_initial,
+        py_name,
+        py_name_i,
     })
+}
+
+/// 拼音索引（扫描与测试夹具共用）：返回 (全拼, 首字母)，内容见 [`pinyin_blob`]
+pub fn pinyin_index(lower: &str) -> (String, String) {
+    (pinyin_blob(lower, Pinyin::plain), pinyin_blob(lower, Pinyin::first_letter))
+}
+
+/// 拼音索引：中文字按 `style` 换成拼音（整段或首字母），其余字符原样保留。
+/// `lower` 已经小写、拼音表本身也是小写，索引不用再降一次。
+///
+/// 多音字只取表里的默认读音（本表没有词级消歧：重庆给出 zq 而不是 cq）——
+/// 真有应用撞上了再考虑接 heteronym 全读音
+fn pinyin_blob(text: &str, style: fn(Pinyin) -> &'static str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch.to_pinyin() {
+            Some(py) => out.push_str(style(py)),
+            None => out.push(ch),
+        }
+    }
+    out
 }
 
 /// 本地化名称：zh_CN → zh → 英文 Name
@@ -795,9 +841,88 @@ fn strip_field_codes(exec: &str) -> String {
         .join(" ")
 }
 
-/// 简单子串匹配（M1）；M2 换模糊匹配 + 拼音
+// 搜索评分（M2 模糊匹配 + 拼音）。None = 没命中；分数越大排得越前，同一档里
+// 调用方保持 scan 的字母序（外加一个最多 4 分的命中位置加分，见 `pos_bonus`）。
+// 拼音索引扫描时就建好（见 [`pinyin_blob`]），这里只是字符串查找——每个键入对
+// 全部应用跑一遍也在微秒级。各档互斥：命中最靠前的那档就返回；相邻档的基数
+// 至少差 8、加分最多 4 分，加分不会跨档。
+mod scores {
+    /// 等于显示名（"firefox"）
+    pub const EXACT: u32 = 120;
+    /// 显示名以查询开头（"fire" 对 Firefox）
+    pub const PREFIX: u32 = 105;
+    /// 显示名（小写）里的子串（"文件" 对 Dolphin 文件管理器）
+    pub const SUB_NAME: u32 = 90;
+    /// 别名/注释里的子串（`lower` 含 GenericName / Comment）
+    pub const SUB: u32 = 78;
+    /// 显示名的全拼里命中（"wenji" 对 Dolphin 文件管理器）
+    pub const PY_NAME: u32 = 66;
+    /// 显示名的拼音首字母里命中（"wjglq"）
+    pub const PY_NAME_I: u32 = 58;
+    /// 全部文字（含别名/注释）的全拼里命中（"wenji" 对 Ark 的别名 压缩文件管理器）
+    pub const PY: u32 = 48;
+    /// 全部文字的拼音首字母里命中
+    pub const PY_I: u32 = 40;
+    /// 显示名的子序列模糊命中（"ffx" 对 firefox）
+    pub const FUZZY: u32 = 30;
+    /// 全拼上的子序列模糊命中（"wjq" 对 文件管理器：跳着跳也对得上。
+    /// 首字母本来就是全拼的子序列，单独的「首字母模糊」档永远排不上，不留）
+    pub const FUZZY_PY: u32 = 18;
+}
+
+/// 同档内的命中位置加分：越早出现越高，最多 4 分（各档基数至少差 8 分，
+/// 这点加分跨不了档）
+fn pos_bonus(pos_chars: usize) -> u32 {
+    4u32.saturating_sub(pos_chars as u32)
+}
+
+/// `contains` 命中在 `text` 的第几个字符处，换算成带加分的分值
+fn contains_score(text: &str, query: &str, base: u32) -> Option<u32> {
+    text.find(query)
+        .map(|byte| base + pos_bonus(text[..byte].chars().count()))
+}
+
+/// 搜索一个应用：命中给分（越大越靠前），没命中 None。`query_lower` 必须已小写。
+/// 空查询全部给 0 分（列全表、按字母序）
+pub fn score(app: &DesktopApp, query_lower: &str) -> Option<u32> {
+    use scores::*;
+    if query_lower.is_empty() {
+        return Some(0);
+    }
+    let name_lower = app.name.to_lowercase();
+    if name_lower == query_lower {
+        return Some(EXACT);
+    }
+    if name_lower.starts_with(query_lower) {
+        return Some(PREFIX);
+    }
+    contains_score(&name_lower, query_lower, SUB_NAME)
+        .or_else(|| contains_score(&app.lower, query_lower, SUB))
+        .or_else(|| contains_score(&app.py_name, query_lower, PY_NAME))
+        .or_else(|| contains_score(&app.py_name_i, query_lower, PY_NAME_I))
+        .or_else(|| contains_score(&app.py_full, query_lower, PY))
+        .or_else(|| contains_score(&app.py_initial, query_lower, PY_I))
+        .or_else(|| {
+            let q: Vec<char> = query_lower.chars().collect();
+            if is_subsequence(&name_lower, &q) {
+                Some(FUZZY)
+            } else if is_subsequence(&app.py_full, &q) {
+                Some(FUZZY_PY)
+            } else {
+                None
+            }
+        })
+}
+
+/// 布尔版搜索（要不要命中）：还有没有别的调用方要用「只判中不中」
 pub fn matches(app: &DesktopApp, query_lower: &str) -> bool {
-    query_lower.is_empty() || app.lower.contains(query_lower)
+    score(app, query_lower).is_some()
+}
+
+/// 子序列：`q` 的字符按顺序都在 `text` 里出现（可以跳着跳）
+fn is_subsequence(text: &str, q: &[char]) -> bool {
+    let mut chars = text.chars();
+    q.iter().all(|&c| chars.any(|t| t == c))
 }
 
 #[cfg(test)]
@@ -1162,14 +1287,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 测试用的应用条目：名字同文件名，无图标
+    /// 测试用的应用条目：名字同文件名，无图标；拼音索引按真的扫出来那样建
     fn app(id: &str, exec: &str) -> DesktopApp {
+        app_named(id, id, exec)
+    }
+
+    /// 自定显示名和别名（进 `lower`）的应用条目
+    fn app_named(name: &str, lower: &str, exec: &str) -> DesktopApp {
+        let lower = lower.to_lowercase();
+        let (py_full, py_initial) = pinyin_index(&lower);
+        let (py_name, py_name_i) = pinyin_index(&name.to_lowercase());
         DesktopApp {
-            id: id.to_string(),
-            name: id.to_string(),
+            id: name.to_string(),
+            name: name.to_string(),
             exec: exec.to_string(),
             icon: None,
-            lower: id.to_lowercase(),
+            py_full,
+            py_initial,
+            py_name,
+            py_name_i,
+            lower,
         }
     }
 
@@ -1408,5 +1545,104 @@ mod tests {
         std::fs::write(&bare, "[General]\nColorScheme=BreezeDark\n").unwrap();
         assert_eq!(kde_terminal(&[bare, dir.join("missing")]), Vec::<String>::new());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 空查询、子串：老行为原样保留（M1 就有的用法）；名字里的子串比别名里的高档
+    #[test]
+    fn empty_query_lists_all_and_substring_still_hits() {
+        let firefox = app_named("Firefox", "Firefox 火狐浏览器", "firefox %u");
+        assert_eq!(score(&firefox, ""), Some(0));
+        assert_eq!(score(&firefox, "火狐"), Some(scores::SUB));
+        assert_eq!(score(&firefox, "浏览器"), Some(scores::SUB));
+        assert!(matches(&firefox, "fire"));
+        assert_eq!(score(&firefox, "chrome"), None);
+        // 名字里的子串走 SUB_NAME，压过别名里的（"olph" 在名字 "Dolphin" 中间）
+        let dolphin = app_named("Dolphin 文件管理器", "Dolphin 文件管理器", "dolphin %u");
+        assert_eq!(score(&dolphin, "olph"), Some(scores::SUB_NAME + pos_bonus(1)));
+    }
+
+    /// 拼音：全拼、首字母都命中；CJK 直接输入照旧走子串。
+    /// 夹具的显示名带上中文，跟真实桌面一致（Dolphin 的 Name[zh_CN] 就是 …文件管理器）
+    #[test]
+    fn pinyin_full_and_initials_match() {
+        let dolphin = app_named("Dolphin 文件管理器", "Dolphin 文件管理器", "dolphin %u");
+        // 全拼（名字里）：py_name = "dolphinwenjianguanliqi"，"wenjian" 从第 7 个字符起
+        assert_eq!(score(&dolphin, "wenjian"), Some(scores::PY_NAME));
+        assert_eq!(score(&dolphin, "wenjianguanliqi"), Some(scores::PY_NAME));
+        // 首字母（名字里）：py_name_i = "dolphin wjglq"（空格原样保留），命中位置深，没加分
+        assert_eq!(score(&dolphin, "wjglq"), Some(scores::PY_NAME_I));
+        // 拼音不能盖过更近的直接命中
+        let kate = app_named("Kate", "Kate 文本编辑器", "kate %u");
+        assert_eq!(score(&kate, "kate"), Some(scores::EXACT));
+        // 纯拉丁应用没有拼音档：不会因为 py 索引多出怪命中
+        let ghostty = app_named("Ghostty", "Ghostty", "ghostty");
+        assert_eq!(score(&ghostty, "wjl"), None);
+    }
+
+    /// 名字里的拼音命中压过只在别名/注释里的：实测抓到的缺陷——「wenji」对
+    /// Dolphin（名字就是 …文件管理器）和 Ark（别名 压缩文件管理器）都命中全拼，
+    /// 不分档的话字母序会让 Ark 排到前面
+    #[test]
+    fn name_pinyin_beats_alias_pinyin() {
+        let dolphin = app_named("Dolphin 文件管理器", "Dolphin 文件管理器", "dolphin %u");
+        let ark = app_named("Ark", "Ark 压缩文件管理器", "ark %u");
+        let sd = score(&dolphin, "wenji").unwrap();
+        let sa = score(&ark, "wenji").unwrap();
+        assert_eq!(sd, scores::PY_NAME);
+        assert_eq!(sa, scores::PY);
+        assert!(sd > sa);
+    }
+
+    /// 模糊：拉丁名和全拼上的子序列都算，跳着跳也行（首字母查询 "wgq" 走全拼的
+    /// 子序列命中）
+    #[test]
+    fn fuzzy_subsequence_matches_skipping_chars() {
+        let firefox = app_named("Firefox", "Firefox 火狐浏览器", "firefox %u");
+        assert_eq!(score(&firefox, "ffx"), Some(scores::FUZZY));
+        let dolphin = app_named("Dolphin 文件管理器", "Dolphin 文件管理器", "dolphin %u");
+        assert_eq!(score(&dolphin, "wgq"), Some(scores::FUZZY_PY));
+        assert_eq!(score(&dolphin, "wjq"), Some(scores::FUZZY_PY));
+        // 顺序不对就不是：把字母倒过来
+        assert_eq!(score(&dolphin, "qgw"), None);
+    }
+
+    /// 排序：分高在前；同分按 scan 顺序（调用方 sort 是稳定排序）。
+    /// "wenji" 对 文件管理器是全拼子串（60），对 文本编辑器只有模糊全拼（25）
+    #[test]
+    fn better_match_ranks_first() {
+        let mut apps = vec![
+            app_named("Kate 文本编辑器", "Kate 文本编辑器", "kate %u"),
+            app_named("Dolphin 文件管理器", "Dolphin 文件管理器", "dolphin %u"),
+        ];
+        // apps::scan 出来的列表按名字排过序，这里模拟它的字母序（Dolphin 在前）
+        apps.sort_by(|a, b| a.name.cmp(&b.name));
+        let ranked: Vec<&DesktopApp> = apps
+            .iter()
+            .filter(|a| score(a, "wenji").is_some())
+            .collect();
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].name, "Dolphin 文件管理器");
+        assert_eq!(ranked[1].name, "Kate 文本编辑器");
+    }
+
+    /// 实机（需要 Linux 桌面）：扫描出来的应用带拼音索引，中文应用能用首字母找到。
+    /// 跑法：`cargo test --lib -- --ignored apps::`
+    #[test]
+    #[ignore]
+    fn scan_builds_pinyin_and_initials_find_zh_apps() {
+        let apps = scan();
+        assert!(apps.iter().all(|a| {
+            !a.py_full.is_empty() && !a.py_initial.is_empty() && !a.py_name.is_empty() && !a.py_name_i.is_empty()
+        }));
+        // mjr 上有中文本地化名的应用：索引里真的有拼音
+        assert!(apps.iter().any(|a| a.py_full != a.lower), "没有应用带中文拼音索引？");
+        // Dolphin（GenericName[zh_CN] = 文件管理器）用首字母找得到
+        let dolphin = by_id(&apps, "org.kde.dolphin").expect("mjr 上应该装了 Dolphin");
+        assert!(
+            matches(dolphin, "wjglq"),
+            "dolphin py_initial = {:?} / lower = {:?}",
+            dolphin.py_initial,
+            dolphin.lower
+        );
     }
 }

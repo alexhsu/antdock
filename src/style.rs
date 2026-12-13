@@ -53,6 +53,8 @@ pub const ACCENT: Color = Color { r: 245.0 / 255.0, g: 181.0 / 255.0, b: 68.0 / 
 pub const ON_ACCENT: Color = Color { r: 28.0 / 255.0, g: 21.0 / 255.0, b: 8.0 / 255.0, a: 1.0 };
 /// 危险（保存失败等）
 pub const DANGER: Color = Color { r: 1.0, g: 122.0 / 255.0, b: 122.0 / 255.0, a: 1.0 };
+/// 危险色的淡底（出错的报错条）
+pub const DANGER_SOFT: Color = Color { r: 1.0, g: 122.0 / 255.0, b: 122.0 / 255.0, a: 41.0 / 255.0 };
 /// 成功
 pub const SUCCESS: Color = Color { r: 90.0 / 255.0, g: 210.0 / 255.0, b: 152.0 / 255.0, a: 1.0 };
 
@@ -211,17 +213,44 @@ pub enum Glyph {
     Gear,
     Power,
     Close,
+    /// 警告：出错的报错条
+    Warn,
+    /// 展开 / 收起（折角朝下 / 朝上）
+    ChevronDown,
+    ChevronUp,
+    /// 「打开插件目录」按钮
+    Folder,
+    /// 「复制」按钮
+    Copy,
+    /// 插件的通用图标：插件没给自己配图标时用
+    Puzzle,
 }
 
+/// 头四个字形当初是照着设计稿手写的（描边 2）；后面的直接取自设计稿的路径（描边 1.75）
 const SEARCH_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>"##;
 const GEAR_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>"##;
 const POWER_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="10"/></svg>"##;
 const CLOSE_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>"##;
+const WARN_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.8v4.8"/><path d="M11.99 15.8h.02"/></svg>"##;
+const CHEVRON_DOWN_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>"##;
+const CHEVRON_UP_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M6 15l6-6 6 6"/></svg>"##;
+const FOLDER_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7.2v11.2h18V9.4a1 1 0 0 0-1-1h-9.4l-2-2.2H4a1 1 0 0 0-1 1z"/></svg>"##;
+const COPY_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="7.25" y="7.25" width="13" height="13" rx="2.2"/><path d="M3.75 15.25V5.75a2 2 0 0 1 2-2h9.5"/></svg>"##;
+/// 拼图块：上边和右边各凸出一个圆头
+const PUZZLE_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 19.5V7.5h5a3 3 0 0 1 6 0h5v3a3 3 0 0 1 0 6v3z"/></svg>"##;
 
 static SEARCH_HANDLE: LazyLock<svg::Handle> = LazyLock::new(|| svg::Handle::from_memory(SEARCH_SVG.as_bytes()));
 static GEAR_HANDLE: LazyLock<svg::Handle> = LazyLock::new(|| svg::Handle::from_memory(GEAR_SVG.as_bytes()));
 static POWER_HANDLE: LazyLock<svg::Handle> = LazyLock::new(|| svg::Handle::from_memory(POWER_SVG.as_bytes()));
 static CLOSE_HANDLE: LazyLock<svg::Handle> = LazyLock::new(|| svg::Handle::from_memory(CLOSE_SVG.as_bytes()));
+static WARN_HANDLE: LazyLock<svg::Handle> = LazyLock::new(|| svg::Handle::from_memory(WARN_SVG.as_bytes()));
+static CHEVRON_DOWN_HANDLE: LazyLock<svg::Handle> =
+    LazyLock::new(|| svg::Handle::from_memory(CHEVRON_DOWN_SVG.as_bytes()));
+static CHEVRON_UP_HANDLE: LazyLock<svg::Handle> =
+    LazyLock::new(|| svg::Handle::from_memory(CHEVRON_UP_SVG.as_bytes()));
+static FOLDER_HANDLE: LazyLock<svg::Handle> = LazyLock::new(|| svg::Handle::from_memory(FOLDER_SVG.as_bytes()));
+static COPY_HANDLE: LazyLock<svg::Handle> = LazyLock::new(|| svg::Handle::from_memory(COPY_SVG.as_bytes()));
+static PUZZLE_HANDLE: LazyLock<svg::Handle> = LazyLock::new(|| svg::Handle::from_memory(PUZZLE_SVG.as_bytes()));
 
 /// 一个界面字形（边长 `size`，染成 `color`）
 pub fn glyph<'a, Message>(g: Glyph, size: f32, color: Color) -> Element<'a, Message>
@@ -233,11 +262,33 @@ where
         Glyph::Gear => &GEAR_HANDLE,
         Glyph::Power => &POWER_HANDLE,
         Glyph::Close => &CLOSE_HANDLE,
+        Glyph::Warn => &WARN_HANDLE,
+        Glyph::ChevronDown => &CHEVRON_DOWN_HANDLE,
+        Glyph::ChevronUp => &CHEVRON_UP_HANDLE,
+        Glyph::Folder => &FOLDER_HANDLE,
+        Glyph::Copy => &COPY_HANDLE,
+        Glyph::Puzzle => &PUZZLE_HANDLE,
     };
     svg::Svg::new(LazyLock::force(handle).clone())
         .width(Length::Fixed(size))
         .height(Length::Fixed(size))
         .style(move |_t, _s| svg::Style { color: Some(color) })
+        .into()
+}
+
+/// 图标位的底：一块凸起的圆角小方块，里面放一个字或字形。插件没有图标图片时用它
+pub fn tile<'a, Message>(content: Element<'a, Message>, size: f32) -> Element<'a, Message>
+where
+    Message: Clone + 'a,
+{
+    container(content)
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .align_x(iced::Alignment::Center)
+        .align_y(iced::Alignment::Center)
+        .style(move |_t| {
+            container::Style { background: Some(Background::Color(RAISED)), border: solid_border((size * 0.3).max(8.0)), ..container::Style::default() }
+        })
         .into()
 }
 

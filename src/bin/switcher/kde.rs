@@ -95,7 +95,7 @@ async fn run_probe(scripting: &ScriptingProxy<'_>, path: &str, active: &Arc<Mute
             let _ = scripting.unload_script(PROBE_PLUGIN).await;
         }
         Err(e) => {
-            eprintln!("switcher: 焦点探测脚本加载失败（初始指向退回第一条）：{e}");
+            tracing::warn!("switcher: 焦点探测脚本加载失败（初始指向退回第一条）：{e}");
             if let Ok(mut slot) = active.lock() {
                 *slot = None;
             }
@@ -179,19 +179,19 @@ pub(super) fn spawn_collector() -> Receiver<SnapshotMsg> {
                 let active = Arc::new(Mutex::new(None));
                 let probe = ActiveProbe { active: active.clone() };
                 if let Err(e) = conn.object_server().at("/org/antdock/switcher", probe).await {
-                    eprintln!("switcher: 焦点探测服务起不来（初始指向退回第一条）：{e}");
+                    tracing::warn!("switcher: 焦点探测服务起不来（初始指向退回第一条）：{e}");
                 } else if let Err(e) = conn.request_name("org.antdock.switcher").await {
-                    eprintln!("switcher: 焦点探测服务名没注册上：{e}");
+                    tracing::warn!("switcher: 焦点探测服务名没注册上：{e}");
                 }
                 // 探测脚本文件（固定一份内容，每轮重装）
                 let probe_path = kwinscript::cache_dir().join("switcher-active.js");
                 if let Err(e) = std::fs::write(&probe_path, ACTIVE_JS) {
-                    eprintln!("switcher: 焦点探测脚本写不进去（初始指向退回第一条）：{e}");
+                    tracing::warn!("switcher: 焦点探测脚本写不进去（初始指向退回第一条）：{e}");
                 }
                 let scripting = match ScriptingProxy::new(&conn).await {
                     Ok(s) => Some(s),
                     Err(e) => {
-                        eprintln!("switcher: 连接 KWin Scripting 失败（初始指向退回第一条）：{e}");
+                        tracing::warn!("switcher: 连接 KWin Scripting 失败（初始指向退回第一条）：{e}");
                         None
                     }
                 };
@@ -206,7 +206,7 @@ pub(super) fn spawn_collector() -> Receiver<SnapshotMsg> {
                 let kwin = match KWinProxy::new(&conn).await {
                     Ok(kwin) => Some(kwin),
                     Err(e) => {
-                        eprintln!("switcher: 连接 KWin 失败 {e}，窗口将不带图标");
+                        tracing::warn!("switcher: 连接 KWin 失败 {e}，窗口将不带图标");
                         None
                     }
                 };

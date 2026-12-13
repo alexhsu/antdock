@@ -1,0 +1,5 @@
+name = "网页搜索"
+version = "1.0.0"
+kind = "launcher"
+keyword = "g"
+icon = "web-browser"

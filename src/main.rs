@@ -39,7 +39,7 @@ use iced::advanced::widget::operation::scrollable::{scroll_to, AbsoluteOffset};
 use iced::advanced::widget::operation::{Operation, Outcome, Scrollable};
 use iced::advanced::widget::operate;
 use iced::widget::scrollable::{Direction, Scrollbar};
-use iced::widget::{button, column, container, row, scrollable, text, tooltip, Responsive, Space, Stack};
+use iced::widget::{button, canvas, column, container, row, scrollable, text, tooltip, Responsive, Space, Stack};
 use iced::{gradient, Background, Border, Color, Element, Length, Padding, Point, Rectangle, Size, Subscription, Task, Vector, window};
 use iced_exwlshell::daemon;
 use iced_exwlshell::reexport::{Anchor, KeyboardInteractivity, Layer, LayerSize, Margin, NewLayerShellSettings, OutputOption};
@@ -55,6 +55,7 @@ mod toplevel;
 mod shortcut;
 
 use antdock::apps::{self, DesktopApp, WinIcons};
+use antdock::widgets::WidgetCanvas;
 use antdock::config::{self, Align, Config, DockConfig, Edge, Pins};
 use antdock::hyprlayer::{self, Placement};
 use antdock::ordered::ActionTx;
@@ -92,6 +93,10 @@ const CHROME_VERTICAL: f32 = 170.0;
 
 /// 自动隐藏的触发热区厚度（逻辑像素）：Dock 收起后贴在屏幕边的隐形细带，鼠标碰到就滑出来
 const HOTSPOT: u32 = 6;
+/// dock 条的内边距（见 `body` 里 bar 的 padding）：内容区高度 = 厚度 - 24，
+/// 小部件画布拿到的是内容区高度（`antdock.height`）
+const BAR_PADDING: f32 = 12.0;
+
 /// 鼠标离开 dock 多久后收起（收起的时机，见 `Dock::arm_hide`）
 const HIDE_DELAY: Duration = Duration::from_millis(350);
 /// 收起/滑出动画每步走的比例（16ms 一步，从一头走到另一头约 200ms）
@@ -103,6 +108,17 @@ fn tick_stream() -> impl iced::futures::Stream<Item = Message> {
         loop {
             futures_timer::Delay::new(std::time::Duration::from_millis(150)).await;
             let _ = output.try_send(Message::Tick);
+        }
+    })
+}
+
+/// iced 订阅要的小部件信号灯包装：灯变了（新画面等）就发一条 `WidgetsDirty`
+fn widget_stream(notify: antdock::plugin::Notify) -> impl iced::futures::Stream<Item = Message> {
+    iced::stream::channel(8, async move |mut output| {
+        let mut seen = 0;
+        loop {
+            futures_timer::Delay::new(std::time::Duration::from_millis(25)).await;
+            notify.notice(&mut seen, || output.try_send(Message::WidgetsDirty).is_ok());
         }
     })
 }
@@ -148,13 +164,15 @@ fn slide_stream() -> impl iced::futures::Stream<Item = Message> {
 }
 
 fn main() -> Result<(), iced_exwlshell::Error> {
-    tracing_subscriber::fmt().init();
+    antdock::logging::init();
     let backend = toplevel::Backend::detect();
     let cfg = Config::load();
-    println!("antdock: 后端 = {backend:?}，dock = {:?}", cfg.dock);
+    tracing::info!("antdock: 后端 = {backend:?}，dock = {:?}", cfg.dock);
     // 居中显示时表面长度跟内容走：启动时先按固定数量给一个（窗口还没数出来）
     let pins_count = cfg.dock.pins.ids(&apps::scan()).len();
-    let (anchor, size, exclusive_zone) = config::dock_layer(&cfg.dock, pins_count, 0);
+    // 小部件这时还没加载出来（Dock::new 在后面），长度先按 0 给，加载完了
+    // sync_centered_length 会补一次重排
+    let (anchor, size, exclusive_zone) = config::dock_layer(&cfg.dock, pins_count, 0, 0.0);
     let (top_rx, top_tx) = toplevel::spawn(backend);
     let top_rx = Arc::new(Mutex::new(top_rx));
     let shortcut_rx = ShortcutRx(Arc::new(Mutex::new(shortcut::spawn())));
@@ -447,6 +465,8 @@ struct Dock {
     kick_chain: bool,
     /// 鼠标离开 dock 的时刻：过了 [`HIDE_DELAY`] 还没回来就收起
     pending_hide: Option<Instant>,
+    /// Lua 小部件（dock 类插件）的宿主：槽位、重画周期、画面
+    widgets: antdock::widgets::Widgets,
 }
 
 /// 悬停提示气泡的内容
@@ -497,6 +517,10 @@ enum Message {
     WindowClosed(window::Id),
     /// portal 快捷键事件到了（快捷键 id，按下/松开）
     Shortcut(String, shortcut::Ev),
+    /// Lua 小部件有了新画面 / 加载完了 / 出错了
+    WidgetsDirty,
+    /// 一块 Lua 小部件被点了一下（第几块，块内的坐标）
+    WidgetClick(usize, f32, f32),
     /// 收起前的光标位置核查结果（stamp 守卫迟到结果；None = 查询失败）
     HideCheck { stamp: u32, inside: Option<bool> },
     /// 几何核对的结果：合成器眼里 dock 的条是什么状态（见 [`Strip`]；查不到为 None），
@@ -520,6 +544,15 @@ impl Dock {
     ) -> (Self, Task<Message>) {
         // 启动时配置就开了自动隐藏：表面按收起的位置给（见 main），这里只差热区上岗
         let boot_hidden = dock.auto_hide;
+        // 小部件画布的可用区域 = dock 条内容区（厚度 - 上下内边距 24，见
+        // `BAR_PADDING`）：竖向条宽高都是它，横向条只有高是它（宽随清单）。
+        // 挪进结构体之前先取
+        let content = (dock.thickness as f32 - BAR_PADDING * 2.0).max(24.0) as u16;
+        let (widget_max_width, widget_height) = if dock.edge.is_horizontal() {
+            (u16::MAX, content)
+        } else {
+            (content, content)
+        };
         // layer 动作的转发流随应用启动一起交出去，之后一直活着（见 antdock::ordered）
         let (actions, forward) = antdock::ordered::channel();
         let mut dock = Self {
@@ -570,12 +603,13 @@ impl Dock {
             kick_until: None,
             kick_chain: false,
             pending_hide: None,
+            widgets: antdock::widgets::Widgets::new(widget_max_width, widget_height),
         };
         dock.pinned = dock.pick_pinned();
         let source = if dock.dock.pins == Pins::Auto { "自动" } else { "配置" };
-        println!("antdock: 固定应用（{source}）= {}", pinned_names(&dock.pinned));
+        tracing::info!("antdock: 固定应用（{source}）= {}", pinned_names(&dock.pinned));
         if dock.dock.auto_hide {
-            println!("antdock: 自动隐藏已开启，以收起状态启动（热区等 dock 表面登记后再建）");
+            tracing::info!("antdock: 自动隐藏已开启，以收起状态启动（热区等 dock 表面登记后再建）");
         }
         // launcher / switcher 是常驻面板：随 Dock 拉起一次（首个 ~1s 的 iced 初始化
         // 藏在登录风暴里），之后快捷键只发 SIGUSR1 让它们自己显示/隐藏，弹出接近瞬时。
@@ -583,7 +617,7 @@ impl Dock {
         for name in ["launcher", "switcher"] {
             dock.start_panel(name);
         }
-        println!("antdock: 常驻面板已拉起（launcher、switcher）");
+        tracing::info!("antdock: 常驻面板已拉起（launcher、switcher）");
         (dock, forward)
     }
 
@@ -611,7 +645,7 @@ impl Dock {
             self.apps = apps::scan();
         }
         self.pinned = self.pick_pinned();
-        eprintln!("dock-ui: 固定应用变化 → {}", pinned_names(&self.pinned));
+        tracing::info!("dock-ui: 固定应用变化 → {}", pinned_names(&self.pinned));
     }
 
     /// 按名字呼出/关闭辅助进程。antdock-config 仍是拉起/杀掉的模式；常驻面板走
@@ -624,14 +658,14 @@ impl Dock {
                 .as_mut()
                 .is_some_and(|child| !child.try_wait().map(|s| s.is_some()).unwrap_or(false));
             if !running {
-                println!("antdock: 拉起 {name}");
+                tracing::info!("antdock: 拉起 {name}");
                 match spawn_helper(name) {
                     Ok(child) => *current = Some(child),
-                    Err(e) => eprintln!("antdock: {name} 启动失败 {e}"),
+                    Err(e) => tracing::error!("antdock: {name} 启动失败 {e}"),
                 }
                 return Task::none();
             }
-            println!("antdock: 关闭 {name}");
+            tracing::info!("antdock: 关闭 {name}");
             if let Some(child) = current.as_mut() {
                 let _ = child.kill();
                 // 不在这里丢弃 Child：留给 Tick 回收，避免僵尸进程
@@ -660,7 +694,7 @@ impl Dock {
             self.start_panel(name);
             return Task::none();
         }
-        println!("antdock: 面板指令 {name} {sig:?}");
+        tracing::debug!("antdock: 面板指令 {name} {sig:?}");
         if let Some(child) = self.panel_slot(name).as_ref() {
             antdock::toggle::notify(child.id(), sig);
         }
@@ -683,10 +717,10 @@ impl Dock {
         self.panel_born.insert(name, Instant::now());
         match spawn_helper(name) {
             Ok(child) => {
-                println!("antdock: 拉起 {name}");
+                tracing::info!("antdock: 拉起 {name}");
                 *self.panel_slot(name) = Some(child);
             }
-            Err(e) => eprintln!("antdock: {name} 启动失败 {e}"),
+            Err(e) => tracing::error!("antdock: {name} 启动失败 {e}"),
         }
     }
 
@@ -713,8 +747,8 @@ impl Dock {
                 continue;
             }
             match exited {
-                Some(status) => println!("antdock: 常驻面板 {name} 已退出（{status}）——重新拉起"),
-                None => println!("antdock: 常驻面板 {name} 不在——重新拉起"),
+                Some(status) => tracing::info!("antdock: 常驻面板 {name} 已退出（{status}）——重新拉起"),
+                None => tracing::info!("antdock: 常驻面板 {name} 不在——重新拉起"),
             }
             self.start_panel(name);
         }
@@ -742,7 +776,7 @@ impl Dock {
                     .unwrap_or(false);
                 self.last_advance_press = Some(now);
                 if dup {
-                    eprintln!("antdock: 丢弃 switcher-alt 重复按下（自动重复）");
+                    tracing::debug!("antdock: 丢弃 switcher-alt 重复按下（自动重复）");
                     None
                 } else {
                     Some(("switcher", antdock::toggle::PanelSig::Advance))
@@ -774,13 +808,22 @@ impl Dock {
             self.apply_pins(pins);
         }
         let mut tasks: Vec<Task<Message>> = Vec::new();
+        // 插件的开关也写在配置里：小部件对一遍名单（尺寸/方向变了之后加载的也拿新值）
+        let content = (self.dock.thickness as f32 - BAR_PADDING * 2.0).max(24.0) as u16;
+        let (max_width, height) = if self.dock.edge.is_horizontal() {
+            (u16::MAX, content)
+        } else {
+            (content, content)
+        };
+        self.widgets.set_area(max_width, height);
+        self.widgets.rescan();
         if relayout {
-            eprintln!("dock-ui: 配置变化 → 重排 {:?}", self.dock);
+            tracing::info!("dock-ui: 配置变化 → 重排 {:?}", self.dock);
             // 长度标记一并清掉：居中显示的新长度在 Tick 里按数量重算
             self.len_for = None;
             if let Some(id) = self.surface {
                 let (anchor, size, _) =
-                    config::dock_layer(&self.dock, self.pinned.len(), self.unpinned_wins().len());
+                    config::dock_layer(&self.dock, self.pinned.len(), self.unpinned_wins().len(), self.widgets_arg());
                 // margin 也要跟着发：换边之后旧的偏移还挂在另一条边上；收起状态则
                 // 按新的厚度把整条推离屏幕
                 self.actions.send(Message::LayoutChange { id, anchor, size });
@@ -795,12 +838,12 @@ impl Dock {
         }
         match (was_auto_hide, auto_hide) {
             (false, true) => {
-                eprintln!("dock-ui: 自动隐藏开启");
+                tracing::info!("dock-ui: 自动隐藏开启");
                 tasks.push(self.ensure_hotspot());
                 tasks.push(self.hide_dock());
             }
             (true, false) => {
-                eprintln!("dock-ui: 自动隐藏关闭");
+                tracing::info!("dock-ui: 自动隐藏关闭");
                 tasks.push(self.drop_hotspot());
                 tasks.push(self.show_dock());
             }
@@ -826,7 +869,7 @@ impl Dock {
         if hide {
             0
         } else {
-            config::dock_layer(&self.dock, self.pinned.len(), self.unpinned_wins().len()).2
+            config::dock_layer(&self.dock, self.pinned.len(), self.unpinned_wins().len(), self.widgets_arg()).2
         }
     }
 
@@ -888,7 +931,7 @@ impl Dock {
         if !self.hidden && !matches!(self.slide, Some((true, _))) {
             return Task::none();
         }
-        eprintln!(
+        tracing::info!(
             "[+{}ms] dock-ui: show_dock（hidden={}）",
             self.born.elapsed().as_millis(),
             self.hidden
@@ -1020,7 +1063,7 @@ impl Dock {
     /// `Message::MainSurface`），所以先把旧的从记录里摘掉再建；旧的等新的登记好了
     /// 才收（见 `Dock::retired`）
     fn recreate_surface(&mut self) -> Task<Message> {
-        eprintln!(
+        tracing::warn!(
             "[+{}ms] dock-ui: 几何核对一直对不上，重建 dock 表面",
             self.born.elapsed().as_millis()
         );
@@ -1036,7 +1079,7 @@ impl Dock {
         self.geom_stamp += 1;
         self.recreated_at = Some(Instant::now());
         let (anchor, size, _) =
-            config::dock_layer(&self.dock, self.pinned.len(), self.unpinned_wins().len());
+            config::dock_layer(&self.dock, self.pinned.len(), self.unpinned_wins().len(), self.widgets_arg());
         self.actions.send(Message::NewLayerShell {
             settings: NewLayerShellSettings {
                 size,
@@ -1060,7 +1103,7 @@ impl Dock {
         if self.hidden && self.slide.is_none() {
             return Task::none();
         }
-        eprintln!(
+        tracing::info!(
             "[+{}ms] dock-ui: hide_dock",
             self.born.elapsed().as_millis()
         );
@@ -1239,7 +1282,7 @@ impl Dock {
         let Some(app) = self.pinned.get(drag.from) else {
             return;
         };
-        eprintln!("dock-ui: 拖动固定图标 {}", app.name);
+        tracing::debug!("dock-ui: 拖动固定图标 {}", app.name);
         self.drag = Some(drag);
     }
 
@@ -1263,10 +1306,10 @@ impl Dock {
             return Task::none();
         };
         if drop == drag.from {
-            eprintln!("dock-ui: 放回原位");
+            tracing::debug!("dock-ui: 放回原位");
             return Task::none();
         }
-        eprintln!("dock-ui: 固定应用排序：{} 挪到第 {} 个", self.pinned[drag.from].name, drop + 1);
+        tracing::debug!("dock-ui: 固定应用排序：{} 挪到第 {} 个", self.pinned[drag.from].name, drop + 1);
         let ids: Vec<String> =
             order(count, drag.from, drop).into_iter().map(|index| self.pinned[index].id.clone()).collect();
         let mut cfg = Config::load();
@@ -1286,7 +1329,7 @@ impl Dock {
         let (app, pinned) = self.icon_app(target);
         let entries = menu::entries(target, app, pinned, self.dock.pins == Pins::Auto);
         let labels: Vec<&str> = entries.iter().map(|entry| entry.label.as_str()).collect();
-        eprintln!("dock-ui: 右键菜单 {target:?} → {}", labels.join(" / "));
+        tracing::debug!("dock-ui: 右键菜单 {target:?} → {}", labels.join(" / "));
         let settings = menu::popup(
             parent,
             self.dock.edge,
@@ -1356,7 +1399,7 @@ impl Dock {
         match cfg.save() {
             // 盯文件的轮询稍后看到的也是这份名单，和这里对得上，不会再刷一遍
             Ok(()) => self.apply_pins(pins),
-            Err(e) => eprintln!("dock-ui: 固定名单没有保存上：{e}"),
+            Err(e) => tracing::error!("dock-ui: 固定名单没有保存上：{e}"),
         }
     }
 
@@ -1369,6 +1412,8 @@ impl Dock {
             Subscription::run(tick_stream),
             // portal 快捷键事件（专用 25ms 节拍，见 shortcut_stream）
             Subscription::run_with(self.shortcut_rx.clone(), |rx| shortcut_stream(rx.0.clone())),
+            // Lua 小部件的答复信号灯（新画面 / 加载完 / 出错）
+            Subscription::run_with(self.widgets.notify(), |notify| widget_stream(notify.clone())),
             // 悬停气泡开着时才跑的跑马灯节拍（150ms 的主节拍带动不了动画）
             if self.tip_showing() {
                 Subscription::run(marquee_stream)
@@ -1429,6 +1474,10 @@ impl Dock {
                     }
                 }
                 self.keep_panels_alive();
+                // Lua 小部件：到周期的派重画，答复落槽；插件文件变了也对一遍
+                // （Watch 只在这里问，改了 main.lua 不用重启 dock）
+                self.widgets.sync();
+                self.widgets.tick(Duration::from_millis(150), Instant::now());
                 // 悬停提示：光标在表面上挪动了才重新查压着哪个图标（每 150ms 一次足够）
                 let mut tasks: Vec<Task<Message>> = Vec::new();
                 // 输入区域 = 只有条本身：气泡带里的点击穿透回下面的窗口。
@@ -1478,22 +1527,8 @@ impl Dock {
                 if self.tick_count % 2 == 0 {
                     tasks.push(self.poll_dock_config());
                 }
-                // 居中显示：长度跟内容走，窗口开关、固定变化都会让条变长变短
-                if self.dock.align == Align::Center {
-                    if let Some(id) = self.surface {
-                        let len = config::dock_content_length(self.pinned.len(), self.unpinned_wins().len())
-                            .min(self.dock.center_size as f32)
-                            .round() as u32;
-                        if self.len_for != Some(len) {
-                            self.len_for = Some(len);
-                            let (anchor, size, _) =
-                                config::dock_layer(&self.dock, self.pinned.len(), self.unpinned_wins().len());
-                            self.actions.send(Message::LayoutChange { id, anchor, size });
-                            // 收起状态下条也在变长变短（只是看不见），独占区保持 0
-                            self.actions.send(Message::ExclusiveZoneChange { id, zone_size: self.zone_now() });
-                        }
-                    }
-                }
+                // 居中显示：长度跟内容走（窗口、固定、小部件的数量都算）
+                self.sync_centered_length();
                 // 几何核对（仅 Hyprland，见 `Message::GeomCheck`）：显示 / 收起全靠 margin，
                 // 合成器实际把 dock 放在哪以它为准——和 dock 自己以为的对不上就把 margin
                 // 重发一遍（2026-12-11/12 实测踩中：dock 以为显示着、其实还在屏幕外，
@@ -1541,14 +1576,14 @@ impl Dock {
                                     if at.elapsed() >= Duration::from_secs(1) {
                                         self.hide_check = None;
                                         self.hide_check_stamp += 1;
-                                        eprintln!(
+                                        tracing::info!(
                                             "[+{}ms] dock-ui: 看门狗收起（指针不在 dock 上）",
                                             self.born.elapsed().as_millis()
                                         );
                                         tasks.push(self.hide_dock());
                                     }
                                 } else if self.hide_check.is_none() {
-                                    eprintln!(
+                                    tracing::info!(
                                         "[+{}ms] dock-ui: 看门狗收起（指针不在 dock 上）",
                                         self.born.elapsed().as_millis()
                                     );
@@ -1588,17 +1623,17 @@ impl Dock {
                 self.tip_scroll_max = (content - (bubble - 8.0)).max(0.0);
             }
             Message::Launch(app) => {
-                eprintln!("dock-ui: 点击应用图标 Launch");
+                tracing::info!("dock-ui: 点击应用图标 Launch");
                 // 应用住进它自己的 scope。放到线程里做：要等 systemd 回包，不能卡住界面
                 std::thread::spawn(move || {
                     if let Err(e) = antdock::launch::spawn(&app.id, &app.exec) {
-                        eprintln!("dock-ui: 启动 {} 失败：{e}", app.name);
+                        tracing::error!("dock-ui: 启动 {} 失败：{e}", app.name);
                     }
                 });
                 return Task::done(Message::Rescan);
             }
             Message::ActivateWin(slot, uuid) => {
-                eprintln!("dock-ui: 点击窗口按钮 slot={slot} uuid={uuid}");
+                tracing::info!("dock-ui: 点击窗口按钮 slot={slot} uuid={uuid}");
                 match self.backend {
                     toplevel::Backend::Kde => {
                         // KWin：spawn 激活辅助进程（先切桌面再聚焦，原生跟随工作区）
@@ -1607,7 +1642,7 @@ impl Dock {
                             .and_then(|p| p.parent().map(|d| d.join("kwinact")))
                             .unwrap_or_else(|| std::path::PathBuf::from("kwinact"));
                         if let Err(e) = std::process::Command::new(path).arg(uuid).spawn() {
-                            eprintln!("dock-ui: kwinact 启动失败 {e}");
+                            tracing::error!("dock-ui: kwinact 启动失败 {e}");
                         }
                     }
                     toplevel::Backend::Hyprland => {
@@ -1621,6 +1656,15 @@ impl Dock {
                 self.pinned = self.pick_pinned();
             }
             Message::Settings => return self.toggle_helper(SETTINGS_BIN),
+            Message::WidgetsDirty => {
+                // 小部件的画面落槽；长度变化交给 Tick 里的 sync_centered_length
+                self.widgets.drain(Instant::now());
+                return Task::none();
+            }
+            Message::WidgetClick(index, x, y) => {
+                self.widgets.click(index, x, y, Instant::now());
+                return Task::none();
+            }
             Message::ToggleLauncher => return self.toggle_helper("launcher"),
             Message::Shortcut(id, ev) => return self.shortcut_event(&id, ev),
             Message::HideCheck { stamp, inside } => {
@@ -1667,7 +1711,7 @@ impl Dock {
                         Strip::Partial => "露了一截",
                         Strip::Shown => "整条都在",
                     };
-                    eprintln!(
+                    tracing::debug!(
                         "[+{}ms] dock-ui: 几何校正（第 {} 次）：合成器里条{}，应为{}——让合成器刷新",
                         self.born.elapsed().as_millis(),
                         self.geom_miss,
@@ -1691,7 +1735,7 @@ impl Dock {
                     && self.drag.is_none()
                     && on_strip == Some(false)
                 {
-                    eprintln!(
+                    tracing::info!(
                         "[+{}ms] dock-ui: 光标不在 dock 上，但没有收到 leave——按事实收起",
                         self.born.elapsed().as_millis()
                     );
@@ -1722,7 +1766,7 @@ impl Dock {
                     // 收起的信号线才稳（见结构体上方「热区常驻值班」的说明）
                     let layers = match (self.dock.auto_hide, self.hotspot.is_some()) {
                         (true, false) => {
-                            println!("antdock: 自动隐藏已开启，建触发热区");
+                            tracing::info!("antdock: 自动隐藏已开启，建触发热区");
                             self.ensure_hotspot()
                         }
                         (true, true) => Task::batch([self.drop_hotspot(), self.ensure_hotspot()]),
@@ -1757,7 +1801,7 @@ impl Dock {
                 } else {
                     "其他"
                 };
-                eprintln!(
+                tracing::debug!(
                     "[+{}ms] dock-ui: enter {kind}（{surface:?}）",
                     self.born.elapsed().as_millis()
                 );
@@ -1783,7 +1827,7 @@ impl Dock {
                 } else {
                     "其他"
                 };
-                eprintln!(
+                tracing::debug!(
                     "[+{}ms] dock-ui: leave {kind}（{surface:?}）",
                     self.born.elapsed().as_millis()
                 );
@@ -1793,7 +1837,7 @@ impl Dock {
                 if Some(surface) == self.hotspot {
                     self.pointer_on_dock = false;
                 } else if Some(surface) == self.surface {
-                    eprintln!(
+                    tracing::debug!(
                         "[+{}ms] dock-ui: leave 位置 = {:?}（条宽 {} 逻辑像素，越界即真离开）",
                         self.born.elapsed().as_millis(),
                         self.cursor,
@@ -1814,7 +1858,7 @@ impl Dock {
             Message::MenuPick(menu, index) => return self.pick_menu_item(menu, index),
             Message::WindowClosed(id) => {
                 if self.menu.as_ref().is_some_and(|menu| menu.id == id) {
-                    eprintln!("dock-ui: 右键菜单已关闭");
+                    tracing::debug!("dock-ui: 右键菜单已关闭");
                     self.menu = None;
                     // 菜单多半是在 dock 外面点掉的；收起交给 Tick 的看门狗（菜单开着时
                     // 它不作数，现在清掉了，倒计时自然开始）
@@ -1837,7 +1881,7 @@ impl Dock {
                 if Some(surface) == self.surface {
                     self.region_for = None;
                 }
-                eprintln!("dock-ui: 表面尺寸 {width}×{height}（窗口 {surface:?}）");
+                tracing::debug!("dock-ui: 表面尺寸 {width}×{height}（窗口 {surface:?}）");
             }
             Message::SlideTick => {
                 let Some((hiding, progress)) = self.slide.as_mut() else {
@@ -1864,8 +1908,8 @@ impl Dock {
                     self.geom_due = true;
                     let what = if hiding { "已收起（自动隐藏）" } else { "已滑出" };
                     match self.slide_began.take() {
-                        Some(at) => eprintln!("dock-ui: {what}，{}ms", at.elapsed().as_millis()),
-                        None => eprintln!("dock-ui: {what}"),
+                        Some(at) => tracing::debug!("dock-ui: {what}，{}ms", at.elapsed().as_millis()),
+                        None => tracing::debug!("dock-ui: {what}"),
                     }
                 }
             }
@@ -2037,7 +2081,7 @@ impl Dock {
         let bar = container(inner)
             .width(if horizontal { Length::Fill } else { Length::Fixed(thickness) })
             .height(if horizontal { Length::Fixed(thickness) } else { Length::Fill })
-            .padding(12.0)
+            .padding(BAR_PADDING)
             .style(move |_t| antdock::style::panel(BG_DOCK, dock_radii(self.dock.edge, self.dock.align)));
         let dock = match self.dock.edge {
             Edge::Top => container(bar).align_y(iced::Alignment::Start),
@@ -2083,6 +2127,52 @@ impl Dock {
     /// 横向条（靠上/靠下），沿边缘方向长 `length`。
     /// 占满显示：窗口栏吃掉剩余宽度，控制按钮推到边缘；
     /// 居中显示：各栏都按内容给（窗口数自适应，见 `center_sections`），没有弹性空隙
+    /// 居中显示：长度跟内容走（窗口、固定、小部件的数量都算）。变了就发新的
+    /// layer 尺寸（Tick 每拍核对，小部件加载完/撤下后 150ms 内就会跟上）
+    fn sync_centered_length(&mut self) {
+        if self.dock.align != Align::Center {
+            return;
+        }
+        let Some(id) = self.surface else { return };
+        let len = config::dock_content_length(self.pinned.len(), self.unpinned_wins().len(), self.widgets_arg())
+            .min(self.dock.center_size as f32)
+            .round() as u32;
+        if self.len_for == Some(len) {
+            return;
+        }
+        self.len_for = Some(len);
+        let (anchor, size, _) =
+            config::dock_layer(&self.dock, self.pinned.len(), self.unpinned_wins().len(), self.widgets_arg());
+        self.actions.send(Message::LayoutChange { id, anchor, size });
+        // 收起状态下条也在变长变短（只是看不见），独占区保持 0
+        self.actions.send(Message::ExclusiveZoneChange { id, zone_size: self.zone_now() });
+    }
+
+    /// 配置几何用的「小部件区域」长度：各块宽度 + 它们之间的间距（布局用
+    /// [`ITEM_SPACING]` 的行距，见 `config::dock_content_length`）；没有就是 0
+    fn widgets_arg(&self) -> f32 {
+        let slots = self.widgets.slots();
+        if slots.is_empty() {
+            return 0.0;
+        }
+        self.widgets.widths_total() + (slots.len() - 1) as f32 * ITEM_SPACING
+    }
+
+    /// Lua 小部件的画布：每块一个 canvas，宽度按清单的 width
+    fn widget_items(&self) -> Vec<Element<'_, Message>> {
+        self.widgets
+            .slots()
+            .iter()
+            .enumerate()
+            .map(|(index, slot)| {
+                canvas(WidgetCanvas::new(slot, index, Message::WidgetClick))
+                    .width(Length::Fixed(slot.width))
+                    .height(Length::Fill)
+                    .into()
+            })
+            .collect()
+    }
+
     fn view_horizontal(&self, length: f32) -> Element<'_, Message> {
         let side = self.tooltip_side();
         let center = self.dock.align == Align::Center;
@@ -2106,6 +2196,12 @@ impl Dock {
                 wins_item.width(Length::Fill).into()
             },
         );
+        // Lua 小部件（时钟之类）摆在这里：窗口栏和右端按钮之间
+        let widgets = self.widget_items();
+        if !widgets.is_empty() {
+            items.push(divider(true));
+            items.extend(widgets);
+        }
         if !center {
             // 窗口列表和右端的按钮之间留弹性空隙
             items.push(Space::new().width(Length::Fill).height(Length::Fixed(0.0)).into());
@@ -2144,6 +2240,11 @@ impl Dock {
                 wins_item.height(Length::Fill).into()
             },
         );
+        let widgets = self.widget_items();
+        if !widgets.is_empty() {
+            items.push(divider(false));
+            items.extend(widgets);
+        }
         if !center {
             items.push(Space::new().width(Length::Fixed(0.0)).height(Length::Fill).into());
         }
@@ -2164,15 +2265,19 @@ impl Dock {
         if self.dock.align != Align::Center {
             return (pinned_section_len(pins, length, CHROME_HORIZONTAL), 0.0);
         }
-        let total = config::dock_content_length(pins, wins)
+        let widgets = self.widgets_arg();
+        // 和 `config::dock_content_length` 一致：小部件区前面有一道分隔线
+        // （两段行距 + 线 1px），行距那两段在窗口栏和小部件之间
+        let widgets_all = if widgets > 0.0 { ITEM_SPACING * 2.0 + 1.0 + widgets } else { 0.0 };
+        let total = config::dock_content_length(pins, wins, widgets)
             .min(self.dock.center_size as f32);
         let section = |n: usize| n as f32 * BTN + n.saturating_sub(1) as f32 * GAP;
         // 与 config::dock_content_length 的几何一致：内边距 24、控制按钮 128、
         // 栏间距 8×2 + 分隔线 1（有固定栏时）
         let ctrl = CONTROLS_LEN + GAP;
         let divider_gap = if pins > 0 { ITEM_SPACING * 2.0 + 1.0 } else { 0.0 };
-        let win_area = (total - 24.0 - ctrl - divider_gap).max(BTN);
-        if total >= config::dock_content_length(pins, wins) {
+        let win_area = (total - 24.0 - ctrl - divider_gap - widgets_all).max(BTN);
+        if total >= config::dock_content_length(pins, wins, widgets) {
             // 没到上限：各栏都按需要给
             (section(pins), section(wins).max(BTN))
         } else {
@@ -2645,6 +2750,10 @@ mod tests {
             exec: String::new(),
             icon: None,
             lower: String::new(),
+            py_full: String::new(),
+            py_initial: String::new(),
+            py_name: String::new(),
+            py_name_i: String::new(),
         };
         assert_eq!(pinned_names(&[]), "（无）");
         assert_eq!(pinned_names(&[app("Dolphin"), app("Ghostty")]), "Dolphin、Ghostty");

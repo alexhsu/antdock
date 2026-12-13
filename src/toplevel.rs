@@ -186,7 +186,7 @@ fn fill_missing_app_ids(icons: &antdock::apps::WinIcons, app: &mut App, enrich_a
             .values_mut()
             .filter(|w| w.app_id.is_empty() && w.title == c.title)
         {
-            eprintln!("toplevel: 窗口「{}」不报类名，按进程（{exe}）认成 {id}", w.title);
+            tracing::info!("toplevel: 窗口「{}」不报类名，按进程（{exe}）认成 {id}", w.title);
             w.app_id = id.clone();
             changed = true;
         }
@@ -239,7 +239,7 @@ pub fn spawn(backend: Backend) -> (Receiver<Vec<WinEntry>>, Sender<Cmd>) {
 
 fn run(tx: Sender<Vec<WinEntry>>, cmd_rx: Receiver<Cmd>) {
     let Ok(conn) = Connection::connect_to_env() else {
-        eprintln!("toplevel: 无法连接 Wayland（在无合成器的环境跳过）");
+        tracing::warn!("toplevel: 无法连接 Wayland（在无合成器的环境跳过）");
         return;
     };
     let mut q = conn.new_event_queue();
@@ -287,7 +287,7 @@ fn run(tx: Sender<Vec<WinEntry>>, cmd_rx: Receiver<Cmd>) {
                     // 可读：放弃预备读，改用 roundtrip 读取并处理（本地往返极快）
                     drop(guard);
                     if let Err(e) = q.roundtrip(&mut app) {
-                        eprintln!("toplevel: 分发错误 {e}；退出监视");
+                        tracing::error!("toplevel: 分发错误 {e}；退出监视");
                         return;
                     }
                 }

@@ -275,6 +275,10 @@ mod tests {
             exec: String::new(),
             icon: None,
             lower: String::new(),
+            py_full: String::new(),
+            py_initial: String::new(),
+            py_name: String::new(),
+            py_name_i: String::new(),
         }
     }
 
